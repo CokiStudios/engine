@@ -1,4 +1,5 @@
 #include "LoopingInterpreter.hpp"
+#include "LoopingCSIDAuth.hpp"
 #include "LoopingREPL.hpp"
 #include "LoopingMacWindow.hpp"
 #include <iostream>
@@ -12,8 +13,11 @@ void print_usage(const char* prog_name) {
     std::cout << "  " << prog_name << " <script.loop>            Execute Looping script\n";
     std::cout << "  " << prog_name << " -i, --persistent <file>  Execute and keep persistent terminal alive (like py -i)\n";
     std::cout << "  " << prog_name << " --metal4 <script.loop>   Execute with Apple Metal 4 graphics acceleration\n";
-    std::cout << "  " << prog_name << " --gui <script.loop>      Execute Looping script in native GUI window (DX11 Win32 / Cocoa+ASM macOS)\n";
+    std::cout << "  " << prog_name << " --gui <script.loop|.lpb> Execute Looping app/bundle in native GUI window\n";
+    std::cout << "  " << prog_name << " --nativbuffer <file>     Render .loop / .lpb directly on NativBuffer BGRA32 framebuffer\n";
+    std::cout << "  " << prog_name << " lpb <init|pack|sign|verify|install|info|unpack> Manage .lpb bundles (.sig + .loopifest)\n";
     std::cout << "  " << prog_name << " --native <script.loop>   Execute Looping script in pure OS native window (Zero Python)\n";
+    std::cout << "  " << prog_name << " <script.loop> --snapshot <out.png> [--at <seconds>]  Render its NativWindow to PNG (macOS)\n";
     std::cout << "  " << prog_name << " --py-gui <script.loop>   Execute Looping script with Python LoopNativeWindow (pygame/compat)\n";
     std::cout << "  " << prog_name << " --dx-window <file.dxwin> Launch native window from .dxwin spec (DX11 Win32 / Cocoa macOS)\n";
     std::cout << "  " << prog_name << " --mac-window <file.dxwin> Launch native macOS Cocoa + Objective-C + Assembly window\n";
@@ -37,7 +41,7 @@ void print_usage(const char* prog_name) {
     std::cout << "  " << prog_name << " auth <login|whoami|logout> CS ID Connect Developer authentication\n";
     std::cout << "  " << prog_name << " repl                     Launch interactive REPL shell\n";
     std::cout << "  " << prog_name << " eval \"<code>\"            Evaluate inline code string\n";
-    std::cout << "  " << prog_name << " test                     Run built-in engine test suite (80 tests)\n";
+    std::cout << "  " << prog_name << " test                     Run built-in engine test suite\n";
     std::cout << "  " << prog_name << " --channel <alpha|omega|prod> Select tier (Alpha! Looping | Omega Looping RC | Prod)\n";
     std::cout << "  " << prog_name << " --version, -v            Display engine version & channel nomenclature\n";
     std::cout << "  " << prog_name << " --help, -h               Show this help message\n\n";
@@ -842,15 +846,13 @@ int run_tests() {
         "val has_pkce = contains(l_url, \"code_challenge=\") && contains(l_url, \"code_challenge_method=S256\") && contains(l_url, \"client_id=c0c11009-4ce0-4b11-8a01-1009c0c1e001\")\n"
         "val auth_res = csid.trigger_auth(\"Jerix Ortiz\", \"jerix@cokistudios.com\")\n"
         "val is_auth_before = csid.is_authenticated()\n"
-        "val user_info = csid.whoami()\n"
-        "val u_name = user_info[\"name\"]\n"
         "csid.logout()\n"
         "val is_auth_after = csid.is_authenticated()\n"
     );
+    // Sin sesión confirmada por el servidor, trigger_auth no crea identidad
     assert_test("CS ID Connect Integrated Default Module (PKCE S256 & Identity)",
                 vm.variables["has_pkce"].is_truthy() &&
-                vm.variables["is_auth_before"].is_truthy() &&
-                vm.variables["u_name"].as_string() == "Jerix Ortiz" &&
+                !vm.variables["is_auth_before"].is_truthy() &&
                 !vm.variables["is_auth_after"].is_truthy());
 
     // Test 61: CSMS E2EE Hardware-Backed Cryptography Subsystem
@@ -1425,6 +1427,372 @@ int run_tests() {
                     dn_smoke_rc == 0);
     }
 
+    // Tests 84-88: NativWindow — paths, paints, window identity, live events and rendering
+    {
+        auto near = [](double a, double b) { return std::abs(a - b) < 0.01; };
+        auto rel = nw_parse_path("M10 10 l20 0 v10 h-20 z m5 5 q10 0 10 10 t10 10");
+        auto arc = nw_parse_path("M0 0A50 50 0 0110 0"); // packed arc flags
+        auto half = nw_parse_path("M0 0 A50 50 0 0 1 100 0");
+        auto cut = nw_parse_path("M0 0 L10");
+        bool finite = true;
+        for (const auto& sg : nw_parse_path("M0 0 A0 0 0 1 1 5 5 A9 9 0 1 1 5 5 S1 1 2 2 X")) {
+            for (double v : sg.v) finite = finite && std::isfinite(v);
+        }
+        assert_test("NativWindow SVG Path Parser (Relative, Smooth, Arcs, Truncated Input)",
+                    rel.size() == 8 && rel[4].cmd == 'Z' && near(rel[5].v[0], 15) && near(rel[5].v[1], 15) &&
+                    near(rel[7].v[4], 35) && near(rel[7].v[5], 35) &&
+                    arc.size() >= 2 && near(arc.back().v[4], 10) && near(arc.back().v[5], 0) &&
+                    half.size() == 3 && near(half[1].v[4], 50) && near(half[1].v[5], -50) &&
+                    cut.size() == 1 && nw_parse_path("L5 5").empty() && nw_parse_path("").empty() && finite);
+
+        NwPaint lin = nw_parse_paint("linear(45, #ff0000, #00ff00@0.3, #0000ff)");
+        NwPaint solid = nw_parse_paint("#abc");
+        std::string smooth = nw_points_to_path({{0, 0}, {10, 5}, {20, 0}}, false, true);
+        assert_test("NativWindow Paints, HSL, Mix & Point Curves",
+                    lin.kind == NwPaint::Linear && near(lin.angle, 45) && lin.stops.size() == 3 &&
+                    near(lin.stops[1].second, 0.3) && near(lin.stops[2].second, 1.0) &&
+                    solid.kind == NwPaint::Solid && solid.stops[0].first == "#abc" &&
+                    nw_parse_paint("radial(#fff,#000)").kind == NwPaint::Radial &&
+                    nw_hsl(0, 1, 0.5) == "#ff0000" && nw_hsl(-240, 1, 0.5) == "#00ff00" &&
+                    nw_mix("#000", "#ffffff", 0.5) == "#808080" && nw_mix("oops", "#112233", 0.5) == "#112233" &&
+                    nw_parse_path(smooth).size() == 3 && near(nw_parse_path(smooth)[2].v[4], 20) &&
+                    nw_points_to_path({}, true, true).empty());
+
+        Interpreter vm_st;
+        vm_st.execute_code(
+            "import NativWindow as nw\n"
+            "nw.window(\"Shape | Test\", 200, 100, \"transparent\")\n"
+            "nw.shape(\"rounded\", 30)\n"
+            "nw.drag(0, 0, 200, 40)\n"
+            "nw.place(\"top-right\")\n"
+            "nw.option(\"level\", \"floating\")\n"
+            "nw.option(\"escape\", false)\n"
+            "nw.font(\"serif\", \"bold\", 2, \"center\", true)\n"
+            "nw.path(\"M0 0 H200 V100 H0 Z\", \"#ff0000\")\n"
+            "val bad = nw.chrome(\"spaceship\")\n"
+        );
+        std::string st_path = "/tmp/looping_nativwindow_test.dxwin";
+        DirectXWindowSpec st_in;
+        bool st_ok = vm_st.current_window.save_dxwin(st_path) && load_dxwin_file(st_path, st_in);
+        std::remove(st_path.c_str());
+        assert_test("NativWindow Window Identity & .dxwin Round-Trip (Classic Defaults Untouched)",
+                    st_ok && st_in.style.shape == "rounded" && near(st_in.style.shape_radius, 30) &&
+                    st_in.style.transparent && !st_in.style.resizable && !st_in.style.escape_closes &&
+                    st_in.style.level == "floating" && st_in.style.place == "top-right" &&
+                    st_in.style.drag_regions.size() == 1 && near(st_in.style.drag_regions[0].w, 200) &&
+                    st_in.style.chrome == "system" && !vm_st.variables["bad"].is_truthy() &&
+                    st_in.draw_ops.size() == 2 && st_in.draw_ops[0].op == "font" && st_in.draw_ops[0].flag &&
+                    !DirectXWindowSpec().style.is_custom());
+
+        Interpreter vm_lv;
+        vm_lv.execute_code(
+            "import NativWindow as nw\n"
+            "nw.window(\"Live\", 200, 100, \"#000000\")\n"
+            "nw.rect(0, 0, 200, 100, \"#101010\")\n"
+            "val ticks = 0\nval seen = 0\nval last = \"\"\nval hot = false\nval at = 0\nval path = \"\"\n"
+            "fn tick(t, dt) {\n    ticks += 1\n    seen = t\n    nw.hotzone(\"door\", 10, 10, 50, 50)\n    hot = nw.hover(\"door\")\n}\n"
+            "fn touched(id) {\n    last = id\n    play tone at 440 Hz for 20 ms\n}\n"
+            "fn clicked(x, y) {\n    at = x\n    nw.circle(x, y, 4, \"#ffffff\")\n}\n"
+            "fn went(id) {\n    path = path + id\n}\n"
+            "fn typed(name) {\n    throw \"bad key\"\n}\n"
+            "nw.on(\"frame\", tick)\nnw.on(\"action\", \"touched\")\nnw.on(\"click\", clicked)\n"
+            "nw.on(\"enter\", went)\nnw.on(\"leave\", went)\nnw.on(\"key\", typed)\nnw.on(\"close\", \"missing\")\n"
+            "val odd = nw.on(\"teleport\", tick)\n"
+        );
+        vm_lv.nw_begin();
+        bool dropped_missing = vm_lv.nw_handlers.count("close") == 0;
+        NwLiveHost host = vm_lv.nw_make_host();
+        DirectXWindowSpec live;
+        for (int i = 0; i < 3; ++i) vm_lv.nw_frame(0.5);
+        host.sync(live);
+        bool frame_ok = vm_lv.variables["ticks"].as_int() == 3 && near(vm_lv.variables["seen"].as_number(), 1.5) &&
+                        live.draw_ops.size() == 2; // one static op + one op from the last frame only
+        nw_pointer_event(host, live.draw_ops, "move", 20, 20);
+        nw_pointer_event(host, live.draw_ops, "press", 20, 20);
+        nw_pointer_event(host, live.draw_ops, "release", 20, 20);
+        vm_lv.nw_frame(0.1);
+        bool action_ok = vm_lv.variables["last"].as_string() == "door" && vm_lv.variables["hot"].is_truthy() &&
+                         vm_lv.variables["at"].as_int() == 0 && vm_lv.nw_state.pending_tones.size() == 1;
+        nw_pointer_event(host, live.draw_ops, "press", 20, 20);
+        nw_pointer_event(host, live.draw_ops, "release", 150, 80); // slid off: neither action nor click
+        bool slide_ok = vm_lv.variables["at"].as_int() == 0;
+        nw_pointer_event(host, live.draw_ops, "press", 150, 80);
+        nw_pointer_event(host, live.draw_ops, "release", 150, 80);
+        vm_lv.nw_frame(0.1);
+        host.sync(live);
+        bool click_ok = vm_lv.variables["at"].as_int() == 150 && live.draw_ops.size() == 3 && // the circle stays
+                        vm_lv.variables["path"].as_string() == "doordoor";
+        NwEvent key;
+        key.name = "key"; key.id = "a";
+        host.dispatch(key);
+        assert_test("NativWindow Live Events: Frame, Hotzone, Click, Hover, Static Layer & Error Isolation",
+                    vm_lv.nw_is_live() && dropped_missing && !vm_lv.variables["odd"].is_truthy() &&
+                    frame_ok && action_ok && slide_ok && click_ok &&
+                    !host.handles("key") && host.handles("frame") && !vm_lv.has_thrown);
+
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+        std::vector<uint8_t> px;
+        auto at = [&](int x, int y, int c) { return static_cast<int>(px[static_cast<size_t>((y * 200 + x) * 4 + c)]); };
+        bool shot = mac_native::snapshot_mac_window(st_in, "", 1.0, &px) && px.size() == 200u * 100u * 4u;
+        bool shape_ok = shot && at(1, 1, 3) == 0 && at(100, 50, 3) == 255 && at(100, 50, 0) > 200;
+        Interpreter vm_dr;
+        vm_dr.execute_code(
+            "import NativWindow as nw\n"
+            "nw.window(\"Draw\", 200, 100, \"transparent\")\n"
+            "nw.circle(50, 50, 40, nw.linear(0, \"#ff0000\", \"#0000ff\"))\n"
+            "nw.push()\nnw.translate(100, 0)\nnw.clip(0, 0, 50, 100)\nnw.path(\"M0 0 H100 V100 H0 Z\", \"#00ff00\")\nnw.pop()\n"
+            "nw.pop()\nnw.push()\n" // unbalanced state must not break the frame
+        );
+        bool drawn = mac_native::snapshot_mac_window(vm_dr.current_window.to_directx_spec(), "", 1.0, &px);
+        assert_test("NativWindow Native Rendering: Window Shape, Gradients, Clip & Transforms",
+                    shape_ok && drawn &&
+                    at(15, 50, 0) > at(15, 50, 2) + 80 && at(85, 50, 2) > at(85, 50, 0) + 80 &&
+                    at(125, 50, 1) > 200 && at(175, 50, 3) == 0);
+#endif
+    }
+
+#if !defined(__EMSCRIPTEN__)
+    // Test 82: NativBuffer BGRA32 Framebuffer Engine & Bundled .loopui inside .loop Programs
+    {
+        Interpreter vm_nb;
+        std::string bmp_out = "/tmp/looping_nativbuffer_test.bmp";
+        std::string ui_file = "/tmp/looping_bundle_skin_test.loopui";
+        {
+            std::ofstream uf(ui_file);
+            uf << "[meta]\nname = \"ShinePulse\"\nauthor = \"Coki Studios\"\n"
+               << "[palette]\nbg_base = \"#070b14\"\naccent = \"#00f5d4\"\n"
+               << "[wallpaper]\nwallpaper_style = \"aurora\"\n"
+               << "[widgets]\nwidget.navbar = \"NativBuffer Studio | .loopui Bundled\"\n"
+               << "widget.card = \"32,78,300,120 | Pulse Card | Bundled inside .loop | .loopui\"\n"
+               << "widget.button = \"32,216,160,38 | Boost | boost_act\"\n";
+        }
+        vm_nb.execute_code(
+            "import NativBuffer as nb\n"
+            "bundle loopui \"" + ui_file + "\"\n"
+            "loopui.set(\"card_radius\", \"18\")\n"
+            "loopui.widget(\"badge\", \"360,84 | NATIVBUFFER_FB\")\n"
+            "nb.window(\"NativBufferShowcase\", 800, 480, \"#070b14\")\n"
+            "nb.pixel(12, 12, \"#00f5d4\")\n"
+            "val ui_meta = loopui.info()\n"
+            "val nb_meta = nb.info()\n"
+            "val fb_dig = nb.digest(4)\n"
+            "val bmp_file = nb.render_bmp(\"" + bmp_out + "\", 3)\n"
+        );
+        std::ifstream bf(bmp_out, std::ios::binary);
+        char hdr[2] = {0, 0};
+        if (bf) bf.read(hdr, 2);
+        bf.close();
+        std::remove(bmp_out.c_str());
+        std::remove(ui_file.c_str());
+        assert_test("NativBuffer BGRA32 Framebuffer & .loopui Bundling inside .loop",
+                    vm_nb.bundled_loopui.loaded &&
+                    vm_nb.bundled_loopui.name == "ShinePulse" &&
+                    vm_nb.bundled_loopui.card_radius == 18 &&
+                    vm_nb.current_window.cards.size() == 1 &&
+                    vm_nb.current_window.buttons.size() == 1 &&
+                    vm_nb.variables["fb_dig"].as_string().rfind("0x", 0) == 0 &&
+                    hdr[0] == 'B' && hdr[1] == 'M');
+    }
+
+    // Test 83: .lpb (Looping Package Bundle) Installer Format (<Pkg>/ + .sig CS Signature + .loopifest)
+    {
+        namespace fs = std::filesystem;
+        fs::path stage_dir = "/tmp/lpb_test_stage";
+        fs::path out_lpb = "/tmp/NovaQuest.lpb";
+        fs::path out_unsigned = "/tmp/NovaQuest_unsigned.lpb";
+        std::error_code ec;
+        fs::remove_all(stage_dir, ec);
+        fs::remove(out_lpb, ec);
+        fs::remove(out_unsigned, ec);
+        fs::create_directories(stage_dir / "NovaQuest", ec);
+
+        {
+            std::ofstream mf(stage_dir / "NovaQuest.loopifest");
+            mf << "name = \"NovaQuest\"\n"
+               << "title = \"Nova Quest DX\"\n"
+               << "version = \"1.4.0\"\n"
+               << "developer = \"Coki Studios\"\n"
+               << "category = \"juegos\"\n"
+               << "min_system_version = \"1.0.0\"\n"
+               << "dependencies = \"NativBuffer, DrawNative, loopui\"\n"
+               << "entry = \"NovaQuest/main.loop\"\n"
+               << "loopui = \"NovaQuest/nova.loopui\"\n"
+               << "cover = \"NovaQuest/cover.bmp\"\n"
+               << "description = \"Aventura espacial empaquetada en .lpb con firma CS.\"\n";
+        }
+        {
+            std::ofstream lf(stage_dir / "NovaQuest" / "nova.loopui");
+            lf << "name = \"NovaSkin\"\nbg_base = \"#090d1a\"\naccent = \"#22eaa8\"\n"
+               << "widget.card = \"28,72,280,110 | Nova HUD | Bundled via .lpb | CS\"\n";
+        }
+        {
+            std::ofstream cf(stage_dir / "NovaQuest" / "cover.bmp", std::ios::binary);
+            std::string bmp = lpb::generate_cover_bmp_bytes(160, 96, 0x0F172A, 0x1E1B4B, 0x00F5D4, 0);
+            cf.write(bmp.data(), static_cast<std::streamsize>(bmp.size()));
+        }
+        {
+            std::ofstream sf(stage_dir / "NovaQuest" / "main.loop");
+            sf << "import NativBuffer as nb\n"
+               << "nb.window(\"Nova Quest DX\", 760, 460, \"#090d1a\")\n"
+               << "nb.blit_bmp(340, 72, 160, 96, \"NovaQuest/cover.bmp\", 12)\n"
+               << "val lpb_magic_check = 777\n";
+        }
+
+        lpb::PackageBundle packed, packed_unsigned;
+        std::string perr;
+        bool pack_ok = lpb::PackageBundle::pack_from_directory(stage_dir, packed, true, &perr) &&
+                       packed.write_lpb_file(out_lpb, &perr) &&
+                       lpb::PackageBundle::pack_from_directory(stage_dir, packed_unsigned, false, &perr) &&
+                       packed_unsigned.write_lpb_file(out_unsigned, &perr);
+
+        lpb::PackageBundle loaded, loaded_unsigned;
+        bool load_ok = pack_ok &&
+                       lpb::PackageBundle::load(out_lpb, loaded, &perr) &&
+                       lpb::PackageBundle::load(out_unsigned, loaded_unsigned, &perr);
+        auto vr_felte = loaded.verify(true, "1.0.0", "1.1.3");
+        auto vr_unsigned_felte = loaded_unsigned.verify(true, "1.0.0", "1.1.3"); // Must reject unsigned on Felte!
+        auto vr_old_os = loaded.verify(true, "0.9.0", "1.1.3");                  // Must fail min_system_version!
+
+        // Missing dependency rejection test
+        lpb::PackageBundle bad_dep = loaded;
+        bad_dep.manifest.dependencies.push_back("nonexistent_quantum_driver_99");
+        auto vr_bad_dep = bad_dep.verify(false, "1.0.0", "1.1.3");
+
+        // Tamper test: modify 1 byte inside NovaQuest/main.loop -> .sig MUST reject!
+        lpb::PackageBundle tampered = loaded;
+        tampered.files["NovaQuest/main.loop"] += "\n# tampered";
+        auto vr_tampered = tampered.verify(true, "1.0.0", "1.1.3");
+
+        // Direct execution of .lpb bundle in Interpreter + compiler .loopui auto-inlining check
+        Interpreter vm_lpb;
+        bool exec_ok = vm_lpb.execute_file(out_lpb.string());
+        std::string inlined = Compiler::inline_bundled_loopui_sources(
+            "bundle loopui \"NovaQuest/nova.loopui\"\n",
+            (stage_dir / "app.loop").string());
+
+        fs::remove_all(stage_dir, ec);
+        fs::remove(out_lpb, ec);
+        fs::remove(out_unsigned, ec);
+
+        assert_test(".lpb Bundle (<Pkg>/ + CS .sig Verification + .loopifest Version/Deps & Direct Run)",
+                    pack_ok && load_ok &&
+                    vr_felte.ok && vr_felte.has_signature && vr_felte.signature_valid &&
+                    !vr_unsigned_felte.ok &&
+                    !vr_old_os.ok && !vr_old_os.system_version_ok &&
+                    !vr_bad_dep.ok && !vr_bad_dep.dependencies_ok &&
+                    !vr_tampered.ok && !vr_tampered.signature_valid &&
+                    exec_ok && vm_lpb.bundled_loopui.loaded &&
+                    vm_lpb.bundled_loopui.name == "NovaSkin" &&
+                    vm_lpb.variables["lpb_magic_check"].as_int() == 777 &&
+                    inlined.find("loopui.inline(") != std::string::npos);
+    }
+#endif
+
+    // Tests 89-96: Parser — trailing index precedence, blocks sharing lines with their braces, one-line if
+    {
+        Interpreter vm_ix;
+        vm_ix.execute_code(
+            "val L = [1, 5, 17, 3, 17]\nval M = {\"k\": [4, 6]}\nval s = 1\nval h = 17.7\n"
+            "val ge = h >= L[s]\nval le = h <= L[s + 1]\nval both = s < L[1] and h > L[2]\n"
+            "val half = (h - L[4]) / 2\nval sum = L[0] + L[1]\nval neg = -L[1]\nval inv = not L[0]\n"
+            "val nested = M[\"k\"][1]\nval lit = [7, 8][1]");
+        auto& ix = vm_ix.variables;
+        assert_test("Trailing Index Precedence (a >= L[i], (a - L[i]) / 2, -L[i])",
+                    ix["ge"].type == ValueType::Bool && ix["ge"].is_truthy() &&
+                    ix["le"].type == ValueType::Bool && !ix["le"].is_truthy() &&
+                    ix["both"].is_truthy() && std::abs(ix["half"].as_number() - 0.35) < 1e-9 &&
+                    ix["sum"].as_int() == 6 && ix["neg"].as_int() == -5 &&
+                    ix["inv"].type == ValueType::Bool && !ix["inv"].is_truthy() &&
+                    ix["nested"].as_int() == 6 && ix["lit"].as_int() == 8);
+
+        Interpreter vm_st;
+        vm_st.execute_code(
+            "val x = 7\nval m = {\"k\": 3}\nval cat = \"a\" + x + \"b\"\nval sq = 'a' + '-' + 'b'\n"
+            "val eq = \"a\" == \"b\"\nval ne = \"a\" != \"b\" and \"c\" == \"c\"\n"
+            "val js = \"{\" + x + \"}\"\nval ip = $\"<{x}\" + \">\"\n"
+            "val esc = \"say \\\"hi\\\" + bye\"\nval inner = \"v {m[\"k\"]}\"\nval ops = \"a + b == c\"");
+        auto& st = vm_st.variables;
+        assert_test("Quoted Operands on Both Ends (\"a\" + x + \"b\", \"a\" == \"b\")",
+                    st["cat"].as_string() == "a7b" && st["sq"].as_string() == "a-b" &&
+                    st["eq"].type == ValueType::Bool && !st["eq"].is_truthy() &&
+                    st["ne"].type == ValueType::Bool && st["ne"].is_truthy() &&
+                    st["js"].as_string() == "{7}" && st["ip"].as_string() == "<7>" &&
+                    st["esc"].as_string() == "say \"hi\" + bye" && st["inner"].as_string() == "v {m[\"k\"]}" &&
+                    st["ops"].as_string() == "a + b == c");
+
+        Interpreter vm_ol;
+        vm_ol.execute_code(
+            "val k = 2\nmut log = \"\"\n"
+            "if k > 1 and k < 1 { log += \"a\" } else { log += \"b\" }\n"
+            "if k > 5 { log += \"c\" } else if k > 1 { log += \"d\"; log += \"e\" } else { log += \"f\" }\n"
+            "if k > 5 { log += \"g\" }\nlog += \"h\"");
+        assert_test("One-Line if / else if / else Blocks", vm_ol.variables["log"].as_string() == "bdeh");
+
+        Interpreter vm_lp;
+        vm_lp.execute_code(
+            "mut q = 5\nmut after = 0\nwhile q > 3 { q -= 1 }\nafter += 1\n"
+            "mut reps = 0\nloop 3 { reps += 1 }\nafter += 1\n"
+            "mut odd = 0\nfor i in 0..5 { if i % 2 == 1 { odd += i } else { odd += 10 } }\n"
+            "fn twice(a) { return a * 2 }\nval tw = twice(4)\n"
+            "mut caught = \"\"\ntry { throw \"boom\" } catch (e) { caught = \"yes\" }\nafter += 1");
+        assert_test("One-Line while / loop / for / fn / try Blocks",
+                    vm_lp.variables["q"].as_int() == 3 && vm_lp.variables["reps"].as_int() == 3 &&
+                    vm_lp.variables["odd"].as_int() == 34 && vm_lp.variables["tw"].as_int() == 8 &&
+                    vm_lp.variables["caught"].as_string() == "yes" && vm_lp.variables["after"].as_int() == 3);
+
+        Interpreter vm_mx;
+        vm_mx.execute_code(
+            "mut q = 2\nmut log = \"\"\nmut after = 0\n"
+            "while q > 0 {\n  if q > 1 {\n    log += \"x\"\n  } else {\n    log += \"}\"\n  }\n  q -= 1\n}\nafter += 1\n"
+            "if q > 5 {\n  log += \"n\"\n} else { log += \"y\" }\n"
+            "if q == 0 { log += \"1\"\n  log += \"2\" }\nafter += 1\n"
+            "try {\n  if q == 0 {\n    log += \"t\"\n  }\n  throw \"z\"\n} catch (e) {\n  log += \"c\"\n}\nafter += 1");
+        assert_test("Nested & Mixed Blocks (else inside while, quoted braces, if inside try)",
+                    vm_mx.variables["log"].as_string() == "x}y12tc" && vm_mx.variables["after"].as_int() == 3);
+
+        Interpreter vm_if;
+        vm_if.execute_code(
+            "mut hp = 0\nwhile (hp < 100) {\n    hp += 10;\n    if (hp >= 30) break;\n}\n"
+            "mut odd = 0\nfor i in 0..6 {\n    if (i % 2 == 0) continue\n    odd += i\n}\n"
+            "fn fact(n) {\n    if (n <= 1) return 1\n    return n * fact(n - 1)\n}\nval f5 = fact(5)\n"
+            "mut log = \"\"\nif (hp == 30) log += \"a\"\nif (hp > 30) log += \"b\"\nif(hp == 30) log += \"c\"\n"
+            "try { if (hp == 30) throw \"boom\" } catch (err) { log += err }");
+        auto& oi = vm_if.variables;
+        assert_test("One-Line if without Arrow (break, continue, return, assign, throw)",
+                    oi["hp"].as_int() == 30 && oi["odd"].as_int() == 9 && oi["f5"].as_int() == 120 &&
+                    oi["log"].as_string() == "acboom");
+
+        Interpreter vm_ib;
+        vm_ib.execute_code(
+            "val a = 2\nval L = [1, 2]\nval p = \"x) -> y\"\nmut log = \"\"\n"
+            "if (a > 1) && (a < 3) -> log += \"1\"\nif (a > 1) and (a > 3) -> log += \"no\"\n"
+            "if (a + 1) * 2 == 6 then log += \"2\"\nif (L)[0] == 1 => log += \"3\"\n"
+            "if (a > 1) == true { log += \"4\" }\nif a > 1 do log += \"5\"\n"
+            "if (p == \"x) -> y\") log += \"6\"\nif (a > 1) log += \"a -> b then c\"");
+        assert_test("One-Line if: Where the Condition Ends (operators, quoted separators)",
+                    vm_ib.variables["log"].as_string() == "123456a -> b then c");
+
+        Interpreter vm_in;
+        vm_in.execute_code(
+            "val on = true\nmut log = \"\"\nmut m = 0\nif (on) m = {\"a\": 1}\n"
+            "if (on) for i in 0..3 { log += i }\nif (not on) for i in 0..3 {\n    log += \"no\"\n}\n"
+            "if (on) loop (2) {\n    log += \"L\"\n}\n"
+            "if (on) if (not on) { log += \"no\" } else { log += \"else\" }\nlog += \".\"");
+        assert_test("One-Line if Whose Statement Opens Its Own Braces",
+                    vm_in.variables["log"].as_string() == "012LLelse." &&
+                    vm_in.variables["m"].type == ValueType::Map);
+
+        Interpreter vm_tc;
+        vm_tc.execute_code(
+            "let x = 10 // trailing comment without semicolon\n"
+            "let y = x + 5 // math comment\n"
+            "let url = \"https://cokistudios.com\" // keep url intact");
+        assert_test("Trailing // Comments Without Semicolon",
+                    vm_tc.variables["x"].as_int() == 10 &&
+                    vm_tc.variables["y"].as_int() == 15 &&
+                    vm_tc.variables["url"].as_string() == "https://cokistudios.com");
+    }
+
     std::cout << "\n" << color::BOLD << (passed == total ? color::GREEN : color::YELLOW)
               << "Results: " << passed << "/" << total << " tests passed." << color::RESET << "\n\n";
 
@@ -1585,6 +1953,9 @@ int main(int argc, char* argv[]) {
                 double elapsed = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 std::cout << "\n" << color::GREEN << "[OK] Standalone binary completed in "
                           << std::fixed << std::setprecision(2) << elapsed << "ms!" << color::RESET << "\n";
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+                if (vm.nw_is_live() && !py_gui_mode) return vm.nw_run_live();
+#endif
                 if (gui_mode && (vm.has_active_window || !vm.current_window.cards.empty() || !vm.current_window.buttons.empty() ||
                                  vm.current_window.is_3d_mode || !vm.current_window.entities_3d.empty() ||
                                  !vm.current_window.entities_2d.empty() || !vm.current_scene3d.entities.empty() ||
@@ -1692,6 +2063,157 @@ int main(int argc, char* argv[]) {
     if (first_arg == "test") {
         return run_tests();
     }
+
+#if !defined(__EMSCRIPTEN__)
+    if (first_arg == "lpb") {
+        if (argc < 4) {
+            std::cout << "Usage:\n"
+                      << "  looping lpb init <PkgNameOrDir> [-o <dest_dir>]\n"
+                      << "  looping lpb pack <src_dir> [-o <out.lpb>] [--unsigned]\n"
+                      << "  looping lpb sign <pkg.lpb|dir> [-o <out.lpb>]\n"
+                      << "  looping lpb verify <pkg.lpb> [--felte]\n"
+                      << "  looping lpb install <pkg.lpb> [--felte]\n"
+                      << "  looping lpb info <pkg.lpb>\n"
+                      << "  looping lpb unpack <pkg.lpb> [-o <dest_dir>]\n";
+            return 1;
+        }
+        namespace fs = std::filesystem;
+        std::string sub = argv[2];
+        std::string target = argv[3];
+        std::string out_arg;
+        bool sign_cs = true;
+        bool felte_strict = false;
+        for (int i = 4; i < argc; ++i) {
+            std::string a = argv[i];
+            if ((a == "-o" || a == "--output") && i + 1 < argc) out_arg = argv[++i];
+            else if (a == "--unsigned" || a == "--no-sign") sign_cs = false;
+            else if (a == "--felte") felte_strict = true;
+            else if (out_arg.empty() && a.rfind("-", 0) != 0) out_arg = a;
+        }
+        std::string err;
+        if (sub == "init") {
+            fs::path tpath(target);
+            std::string pkg_name = lpb::sanitize_pkg_name(tpath.filename().string());
+            fs::path dest_dir = out_arg.empty() ? tpath : fs::path(out_arg);
+            if (!lpb::PackageBundle::scaffold_directory(dest_dir, pkg_name, &err)) {
+                std::cerr << color::RED << "[LPB INIT ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            std::cout << color::GREEN << "[LPB INIT OK]" << color::RESET << " Scaffolded " << dest_dir.string()
+                      << " (" << pkg_name << "/ + " << pkg_name << ".loopifest + theme.loopui + cover.bmp)\n";
+            return 0;
+        }
+        if (sub == "pack") {
+            lpb::PackageBundle b;
+            if (!lpb::PackageBundle::pack_from_directory(target, b, sign_cs, &err)) {
+                std::cerr << color::RED << "[LPB PACK ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            if (out_arg.empty()) out_arg = b.manifest.name + ".lpb";
+            if (!b.write_lpb_file(out_arg, &err)) {
+                std::cerr << color::RED << "[LPB WRITE ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            std::cout << color::GREEN << "[LPB PACK OK]" << color::RESET << " Created " << out_arg
+                      << " (Package: " << b.manifest.name << "/ | .loopifest | "
+                      << (b.has_sig ? "CS .sig SIGNED" : "unsigned") << ")\n";
+            return 0;
+        }
+        if (sub == "sign") {
+            lpb::PackageBundle b;
+            if (!lpb::PackageBundle::load(target, b, &err)) {
+                std::cerr << color::RED << "[LPB SIGN ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            b.sign_with_cs_authority();
+            std::error_code ec;
+            if (fs::is_directory(target, ec) && out_arg.empty()) {
+                std::ofstream sf(fs::path(target) / (b.manifest.name + ".sig"), std::ios::binary | std::ios::trunc);
+                sf.write(b.raw_sig_bytes.data(), static_cast<std::streamsize>(b.raw_sig_bytes.size()));
+                std::cout << color::GREEN << "[LPB SIGN OK]" << color::RESET << " Signed " << target << "/" << b.manifest.name << ".sig\n";
+                return 0;
+            }
+            std::string dest = out_arg.empty() ? target : out_arg;
+            if (!b.write_lpb_file(dest, &err)) {
+                std::cerr << color::RED << "[LPB WRITE ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            std::cout << color::GREEN << "[LPB SIGN OK]" << color::RESET << " Signed CS .sig -> " << dest << "\n";
+            return 0;
+        }
+        if (sub == "verify" || sub == "info") {
+            lpb::PackageBundle b;
+            if (!lpb::PackageBundle::load(target, b, &err)) {
+                std::cerr << color::RED << "[LPB LOAD ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            auto vr = b.verify(felte_strict, lpb::kDefaultSystemVersion, vm.engine_version);
+            std::ostringstream dep_s;
+            for (size_t di = 0; di < b.manifest.dependencies.size(); ++di) {
+                if (di > 0) dep_s << ", ";
+                dep_s << b.manifest.dependencies[di];
+            }
+            std::cout << "Package        : " << b.manifest.name << "/ (" << b.manifest.title << " v" << b.manifest.version << ")\n"
+                      << "Developer      : " << b.manifest.developer << " [" << b.manifest.category << "]\n"
+                      << "Min Loop OS    : " << b.manifest.min_system_version << "\n"
+                      << "Dependencies   : " << (dep_s.str().empty() ? "none" : dep_s.str()) << "\n"
+                      << "Entry / LoopUI : " << b.manifest.entry << (b.manifest.loopui.empty() ? "" : (" + " + b.manifest.loopui)) << "\n"
+                      << "Cover Art      : " << (b.manifest.cover.empty() ? "(auto)" : b.manifest.cover) << "\n"
+                      << "CS Signature   : " << (vr.signature_valid ? "VERIFIED (.sig OK)" : (vr.has_signature ? "INVALID (.sig TAMPERED)" : "UNSIGNED")) << "\n"
+                      << "Status         : " << (vr.ok ? "READY" : ("BLOCKED — " + vr.error)) << "\n";
+            return vr.ok ? 0 : 1;
+        }
+        if (sub == "install") {
+            lpb::PackageBundle b;
+            if (!lpb::PackageBundle::load(target, b, &err)) {
+                std::cerr << color::RED << "[LPB LOAD ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            auto vr = b.verify(felte_strict, lpb::kDefaultSystemVersion, vm.engine_version);
+            if (!vr.ok) {
+                std::cerr << color::RED << "[LPB INSTALL BLOCKED] " << vr.error << color::RESET << "\n";
+                return 1;
+            }
+            std::string home = get_user_home();
+            if (home.empty()) home = ".";
+            std::string slug;
+            for (char c : b.manifest.name) {
+                if (std::isalnum(static_cast<unsigned char>(c))) slug.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                else if (c == '-' || c == '_') slug.push_back('-');
+            }
+            if (slug.empty()) slug = "loopos-app";
+            fs::path data_dir = fs::path(home) / ".local" / "share" / "loopos";
+            fs::path dest_dir = data_dir / "apps" / slug;
+            std::error_code ec;
+            fs::create_directories(dest_dir, ec);
+            fs::path lpb_dest = dest_dir / (b.manifest.name + ".lpb");
+            if (!b.write_lpb_file(lpb_dest, &err) || !b.unpack_to_dir(dest_dir, &err)) {
+                std::cerr << color::RED << "[LPB INSTALL ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            std::cout << color::GREEN << "[LPB INSTALL OK]" << color::RESET << " Installed " << b.manifest.title
+                      << " -> " << dest_dir.string()
+                      << (vr.signature_valid ? " (CS .sig VERIFIED)" : " (unsigned homebrew)") << "\n";
+            return 0;
+        }
+        if (sub == "unpack") {
+            lpb::PackageBundle b;
+            if (!lpb::PackageBundle::load(target, b, &err)) {
+                std::cerr << color::RED << "[LPB LOAD ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            if (out_arg.empty()) out_arg = b.manifest.name + "_unpacked";
+            if (!b.unpack_to_dir(out_arg, &err)) {
+                std::cerr << color::RED << "[LPB UNPACK ERROR] " << err << color::RESET << "\n";
+                return 1;
+            }
+            std::cout << color::GREEN << "[LPB UNPACK OK]" << color::RESET << " Extracted to " << out_arg << "\n";
+            return 0;
+        }
+        std::cerr << "Unknown lpb command: " << sub << "\n";
+        return 1;
+    }
+#endif
 
     if (first_arg == "doctor") {
         vm.print_banner();
@@ -2197,75 +2719,93 @@ int main(int argc, char* argv[]) {
     // CS ID Connect Authentication: looping auth <login|whoami|logout>
     if (first_arg == "auth") {
         std::string auth_subcmd = (argc >= 3) ? argv[2] : "status";
-        std::string home_str = get_user_home();
-        std::string auth_file = (!home_str.empty() ? home_str : ".") + "/.looping_csid_auth";
+        auto mask = [](const std::string& tok) {
+            return tok.size() > 8 ? tok.substr(0, 4) + "..." + tok.substr(tok.size() - 4) : std::string("****");
+        };
 
         if (auth_subcmd == "login") {
-            std::cout << color::BOLD << color::CYAN << "[CS ID Connect]" << color::RESET << " Initiating authentication flow for Looping CLI...\n";
-            std::string client_id = "c0c11009-4ce0-4b11-8a01-1009c0c1e001";
-            std::string redirect_uri = "https://cokistudios.com/client-demo";
-            std::string code_verifier = CryptoUtils::random_hex(32);
-            std::string code_challenge = CryptoUtils::sha256_hex(code_verifier);
+            std::string origin = LoopingCSID::origin();
+            std::string verifier = CryptoUtils::random_hex(32);
+            std::string challenge = CryptoUtils::sha256_hex(verifier);
             std::string state = CryptoUtils::random_hex(16);
-            std::string auth_url = "https://cokistudios.com/authorize?client_id=" + client_id + 
-                                  "&redirect_uri=" + redirect_uri + 
-                                  "&response_type=code&scope=openid+profile+email+offline_access" +
-                                  "&code_challenge=" + code_challenge + 
-                                  "&code_challenge_method=S256" + 
-                                  "&state=" + state;
+            std::string auth_url = origin + "/authorize?client_id=" + LoopingCSID::kClientId +
+                                   "&redirect_uri=" + LoopingCSID::kRedirectUriEncoded +
+                                   "&response_type=code&scope=openid+profile+email" +
+                                   "&code_challenge=" + challenge + "&code_challenge_method=S256&state=" + state;
 
+            std::cout << color::BOLD << color::CYAN << "[CS ID Connect]" << color::RESET << " Initiating authentication flow for Looping CLI...\n";
             std::cout << color::YELLOW << "Opening authorization URL in browser:" << color::RESET << "\n";
             std::cout << "  " << auth_url << "\n\n";
-
+            if (!std::getenv("LOOPING_NO_BROWSER")) {
 #ifdef __APPLE__
-            system(("open \"" + auth_url + "\" 2>/dev/null").c_str());
+                system(("open \"" + auth_url + "\" 2>/dev/null").c_str());
 #elif __linux__
-            system(("xdg-open \"" + auth_url + "\" 2>/dev/null").c_str());
+                system(("xdg-open \"" + auth_url + "\" 2>/dev/null").c_str());
 #elif _WIN32
-            system(("start \"\" \"" + auth_url + "\" 2>/dev/null").c_str());
+                system(("start \"\" \"" + auth_url + "\" 2>/dev/null").c_str());
 #endif
-
-            std::cout << "Paste the Authorization Code or Token received from the portal:\n> ";
-            std::string token;
-            if (std::cin >> token && !token.empty()) {
-                std::ofstream out(auth_file);
-                if (out.is_open()) {
-                    out << "token=" << token << "\n";
-                    out << "client_id=" << client_id << "\n";
-                    out << "code_verifier=" << code_verifier << "\n";
-                    out << "auth_time=" << time(nullptr) << "\n";
-                    out.close();
-                    std::cout << color::GREEN << "✔ [SUCCESS]" << color::RESET << " Successfully authenticated with CS ID Connect!\n";
-                    std::cout << "Credentials stored in " << auth_file << "\n";
-                } else {
-                    std::cerr << color::RED << "Error: Could not save credentials." << color::RESET << "\n";
-                    return 1;
-                }
             }
+
+            std::cout << "After signing in, paste the code shown on the CS ID page:\n> ";
+            std::string code;
+            if (!(std::cin >> code) || code.empty()) {
+                std::cerr << color::RED << "Error: no code received." << color::RESET << "\n";
+                return 1;
+            }
+
+            auto exchanged = LoopingCSID::exchange_code(code, verifier);
+            if (!exchanged.ok) {
+                std::cerr << color::RED << "Error: " << exchanged.error << color::RESET << "\n";
+                return 1;
+            }
+            std::string token = exchanged.fields["access_token"];
+            auto who = LoopingCSID::userinfo(token);
+            if (!who.ok) {
+                std::cerr << color::RED << "Error: " << who.error << color::RESET << "\n";
+                return 1;
+            }
+
+            // Solo se guarda lo que el servidor confirmó
+            LoopingCSID::Fields session = {
+                {"access_token", token},
+                {"expires_at", std::to_string(std::time(nullptr) + std::atol(exchanged.fields["expires_in"].c_str()))},
+                {"client_id", LoopingCSID::kClientId},
+                {"origin", origin},
+                {"sub", who.fields["sub"]},
+                {"email", who.fields["email"]},
+                {"name", who.fields["name"]}
+            };
+            if (!LoopingCSID::save_session(session)) {
+                std::cerr << color::RED << "Error: could not save credentials to " << LoopingCSID::session_path() << color::RESET << "\n";
+                return 1;
+            }
+            std::cout << color::GREEN << "✔ [SUCCESS]" << color::RESET << " Signed in as " << who.fields["email"] << "\n";
+            std::cout << "Session stored in " << LoopingCSID::session_path() << " (readable only by you)\n";
             return 0;
         } else if (auth_subcmd == "whoami" || auth_subcmd == "status") {
-            std::ifstream in(auth_file);
-            if (!in.is_open()) {
+            LoopingCSID::Fields saved = LoopingCSID::load_session();
+            if (saved.empty()) {
                 std::cout << color::YELLOW << "Not logged in to CS ID Connect." << color::RESET << "\n";
                 std::cout << "Run 'looping auth login' to authenticate.\n";
                 return 0;
             }
-            std::cout << color::BOLD << color::CYAN << "[CS ID Connect Session]" << color::RESET << "\n";
-            std::string line;
-            while (std::getline(in, line)) {
-                if (line.rfind("token=", 0) == 0) {
-                    std::string tok = line.substr(6);
-                    std::string masked = tok.size() > 8 ? tok.substr(0, 4) + "..." + tok.substr(tok.size() - 4) : "****";
-                    std::cout << "  • Token: " << masked << "\n";
-                } else {
-                    std::cout << "  • " << line << "\n";
-                }
+            auto id = LoopingCSID::verified_identity();
+            if (!id.ok) {
+                std::cerr << color::RED << "Session not valid: " << id.error << color::RESET << "\n";
+                std::cerr << "Run 'looping auth login' to sign in again.\n";
+                return 1;
             }
-            in.close();
+            std::cout << color::BOLD << color::CYAN << "[CS ID Connect Session]" << color::RESET << "\n";
+            std::cout << "  • Name:    " << id.fields["name"] << "\n";
+            std::cout << "  • Email:   " << id.fields["email"] << "\n";
+            std::cout << "  • Subject: " << id.fields["sub"] << "\n";
+            std::cout << "  • Token:   " << mask(id.fields["access_token"]) << "\n";
+            std::cout << "  • Server:  " << saved["origin"] << "\n";
             return 0;
         } else if (auth_subcmd == "logout") {
-            std::remove(auth_file.c_str());
-            std::cout << color::GREEN << "✔ [SUCCESS]" << color::RESET << " Logged out from CS ID Connect session.\n";
+            // El token no se revoca en el servidor: solo se borra de esta máquina
+            std::remove(LoopingCSID::session_path().c_str());
+            std::cout << color::GREEN << "✔ [SUCCESS]" << color::RESET << " Local CS ID session removed.\n";
             return 0;
         } else {
             std::cerr << "Unknown auth subcommand: " << auth_subcmd << "\n";
@@ -2553,10 +3093,36 @@ int main(int argc, char* argv[]) {
     std::string script_path = "";
     std::string target_ui = "";
 
+    bool nativbuffer_fb_mode = false;
+    bool nativbuffer_clean_mode = false;
+    int nativbuffer_max_frames = 0;
+    std::string nativbuffer_dump_bmp;
+    std::string nw_snapshot_path;
+    double nw_snapshot_time = 0.0;
+    int nw_max_frames = 0;
+
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--gui" || arg == "-g" || arg == "--window") {
             gui_mode = true;
+        } else if (arg == "--nativbuffer" || arg == "--nb" || arg == "--fb") {
+            gui_mode = true;
+            native_mode = true;
+            nativbuffer_fb_mode = true;
+        } else if (arg == "--nativbuffer-clean" || arg == "--nb-clean") {
+            nativbuffer_clean_mode = true;
+            nativbuffer_fb_mode = true;
+        } else if ((arg == "--nativbuffer-frames" || arg == "--nb-frames") && i + 1 < argc) {
+            nativbuffer_max_frames = std::atoi(argv[++i]);
+        } else if ((arg == "--nativbuffer-dump" || arg == "--nb-dump") && i + 1 < argc) {
+            nativbuffer_dump_bmp = argv[++i];
+            nativbuffer_fb_mode = true;
+        } else if (arg == "--snapshot" && i + 1 < argc) {
+            nw_snapshot_path = argv[++i];
+        } else if (arg == "--at" && i + 1 < argc) {
+            nw_snapshot_time = std::atof(argv[++i]);
+        } else if (arg == "--window-frames" && i + 1 < argc) {
+            nw_max_frames = std::max(0, std::atoi(argv[++i]));
         } else if (arg == "--native" || arg == "-n" || arg == "--os") {
             gui_mode = true;
             native_mode = true;
@@ -2621,6 +3187,26 @@ int main(int argc, char* argv[]) {
     bool success = vm.execute_file(script_path);
     vm.sync_stage_to_window();
 
+    if (success && !nw_snapshot_path.empty()) {
+        const bool shot = vm.nw_snapshot(nw_snapshot_path, nw_snapshot_time);
+        std::cout << (shot ? color::GREEN : color::RED) << "[NATIVWINDOW]" << color::RESET
+                  << (shot ? " Snapshot saved: " : " Snapshot failed: ") << nw_snapshot_path << "\n";
+        return shot ? 0 : 1;
+    }
+    if (success && vm.nw_is_live()) {
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+        if (!py_gui_mode && !nativbuffer_fb_mode) {
+            std::cout << color::CYAN << "[NATIVWINDOW]" << color::RESET << " Live window: " << color::BOLD
+                      << vm.current_window.title << color::RESET << "\n" << std::flush;
+            return vm.nw_run_live(nw_max_frames);
+        }
+#endif
+        // Other backends show a still scene: give them the first frame.
+        vm.nw_simulate(0.0);
+        std::cout << color::YELLOW << "[NATIVWINDOW]" << color::RESET
+                  << " Live events are only available on macOS windows. Showing the first frame.\n";
+    }
+
     bool has_stage_or_3d = vm.current_window.is_3d_mode || !vm.current_window.entities_3d.empty() ||
                            !vm.current_window.entities_2d.empty() || !vm.current_scene3d.entities.empty() ||
                            !vm.stage.entities_2d.empty();
@@ -2630,9 +3216,36 @@ int main(int argc, char* argv[]) {
                               !vm.current_window.sliders.empty() ||
                               !vm.current_window.toggles.empty() ||
                               !vm.current_window.progress_bars.empty() ||
+                              !vm.current_window.draw_ops.empty() ||
                               !vm.last_exported_native_script.empty() || 
                               vm.has_active_window ||
                               has_stage_or_3d;
+#if !defined(__EMSCRIPTEN__)
+    if (vm.bundled_loopui.loaded) has_window_content = true;
+    if (success && (nativbuffer_fb_mode || (!py_gui_mode && gui_mode &&
+#if defined(__linux__)
+        true
+#else
+        false
+#endif
+    ))) {
+        bool show_win = nativbuffer_dump_bmp.empty() || gui_mode;
+        if (!nativbuffer_dump_bmp.empty() && nativbuffer_max_frames > 0) show_win = false;
+        std::cout << color::CYAN << "[NATIVBUFFER]" << color::RESET
+                  << " Rendering on NativBuffer BGRA32 Framebuffer"
+                  << (vm.bundled_loopui.loaded ? (" (.loopui: " + vm.bundled_loopui.name + ")") : "") << "...\n";
+        int nrc = nativbuffer::NativBuffer::run(
+            vm.current_window.to_directx_spec(),
+            &vm.bundled_loopui,
+            nativbuffer_max_frames,
+            show_win,
+            nativbuffer_dump_bmp,
+            nullptr,
+            &vm.virtual_lpb_files,
+            nativbuffer_clean_mode);
+        return nrc;
+    }
+#endif
     bool has_window = has_window_content || gui_mode;
 
     if (success && has_window) {

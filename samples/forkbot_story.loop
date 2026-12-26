@@ -1,0 +1,97 @@
+# ═══════════════════════════════════════════════════════════════════
+# 🤖 FORKBOT: CRÓNICAS 2D/3D & SANDBOX ALGEBRAICO (100% EN UN .LOOP)
+# No requiere story_window.js ni archivos externos.
+# Ejecución directa: looping --gui game.loop
+# ═══════════════════════════════════════════════════════════════════
+
+use module "loop-node-window"
+import loop.engine as game
+
+# Función del modelo algebraico de energía mecánica (Innova Mate)
+fn calc_force_energy(m, v, h) => (0.5 * m * (v * v)) + (9.8 * m * h);
+
+define game "ForkbotStory2D3D" version 2.8:
+    create window with title "Forkbot — Campaña 2D/3D, Escenarios & Tabla de Fuerza" and size (760, 440)
+    set theme to "dark_neon"
+
+    # ── 1. Configuración Global 2D + Cámara de Proyección 3D ──
+    game.world(width: 3200, height: 440)
+    game.scenario(name: "Crónicas de Forkbot: 4 Escenarios 2D/3D", weather: "void", bg: "#060913", accent: "#38bdf8")
+    game.physics(gravity: 980, friction: 0.82, time_scale: 1.0, coyote_time: 0.14)
+    game.camera3d(fov: 320, distance: 180, pitch: 15, yaw: 0, mode: "hybrid")
+    game.lives(3)
+
+    # ── 2. Selector de Escenarios Declarativo (Renderizado automático en la ventana) ──
+    game.stage_preset(id: "act1", label: "🏢 1. Lab Hello! Inc. (Láseres & 3D)", at: (70, 300), weather: "rain", gravity: 980, overdrive: false, color: "#38bdf8")
+    game.stage_preset(id: "act2", label: "🕳️ 2. Dimensión Visionaria (0.36G)", at: (820, 260), weather: "void", gravity: 920, overdrive: false, color: "#c084fc")
+    game.stage_preset(id: "act3", label: "⚡ 3. Mundo Roto (Escombros & Sierras)", at: (1780, 260), weather: "ember", gravity: 980, overdrive: false, color: "#f59e0b")
+    game.stage_preset(id: "boss", label: "👹 4. Boss Arena: Titán Blueline (760 Golpes)", at: (2560, 260), weather: "ember", gravity: 960, overdrive: true, color: "#ef4444")
+
+    # ── 3. Tabla Algebraica Interactiva Declarativa (Innova Mate: Em = 0.5*m*v^2 + 9.8*m*h) ──
+    ui.algebra_table(title: "📊 Modelo Algebraico en Vivo", formula: "Em = 0.5*m*v^2 + 9.8*m*h", monster_hits: 760)
+    ui.algebra_row(label: "1. Escape Azotea Hello! Inc. (Speed Up)", m: 2.5, v: 4.0, h: 1.2, hits: 0)
+    ui.algebra_row(label: "2. Vórtice Visionario 0.36G (Jumping)", m: 3.5, v: 7.5, h: 4.0, hits: 350)
+    ui.algebra_row(label: "3. Despertar Monstruo vs. Blueline (Shoot)", m: 8.0, v: 14.0, h: 6.0, hits: 760)
+
+    print "📖 Escenario 1 (0-800px): Escape del Lab Hello! Inc -> Cristales, Láseres, Torretas y Cubo 3D."
+    print "📖 Escenario 2 (800-1750px): Singularidad de Blueline -> Agujero Negro 3D (0.36G) y Virus."
+    print "📖 Escenario 3 (1750-2550px): El Mundo Roto -> Escombros flotantes, Sierras 2D y Cristales 3D."
+    print "📖 Escenario 4 (2550-3200px): Coliseo Final -> Forkbot Monstruo vs. Titán Blueline."
+
+    # ── Protagonista: Forkbot ──
+    spawn.player(name: "Forkbot", at: (70, 310), speed: 295, jump: 455, health: 100)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 🏢 ESCENARIO 1: ESCAPE DE HELLO! INC. & AZOTEAS NEÓN (0 - 800 px)
+    # ═══════════════════════════════════════════════════════════════════
+    spawn.cube3d(name: "NÚCLEO HELLO! INC", at: (340, 130), z: 120, size: 52, speed: 1.3, color: "#38bdf8")
+    spawn.platform(at: (40, 340), size: (170, 18), color: "#38bdf8")
+    spawn.breakable(at: (215, 260), size: (28, 80), health: 40, points: 150, color: "#38bdf8")
+    spawn.pad(at: (185, 326), power: 670)
+    spawn.platform(at: (270, 245), size: (170, 18), color: "#6366f1")
+    spawn.laser_hazard(at: (360, 135), size: (12, 110), interval: 1.8, damage: 25, color: "#f43f5e")
+    spawn.powerup(type: "shield", at: (320, 195), label: "ESCUDO", color: "#00f5d4")
+    spawn.enemy(name: "HelloSecDrone", at: (520, 348), range: (440, 680), speed: 85, health: 40)
+    spawn.platform(at: (480, 280), size: (150, 18), color: "#38bdf8")
+    spawn.turret(name: "HelloTurret", at: (640, 245), fire_rate: 2.1, range: 450, color: "#f59e0b")
+    spawn.checkpoint(at: (720, 332), label: "CP-1: AZOTEA HELLO!")
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 🕳️ ESCENARIO 2: AGUJERO NEGRO & DIMENSIÓN VISIONARIA (800 - 1750 px)
+    # ═══════════════════════════════════════════════════════════════════
+    spawn.sphere3d(name: "SINGULARIDAD 3D", at: (1180, 145), z: 110, radius: 56, rings: 7, speed: 1.5, color: "#c084fc")
+    spawn.gravity_zone(at: (800, 60), size: (880, 330), scale: 0.36, wind_x: 15, label: "HORIZONTE 0.36G", color: "#c084fc")
+    spawn.spike(at: (860, 372), size: (70, 20), damage: 30)
+    spawn.orb(at: (910, 250), power: 540, color: "#c084fc")
+    spawn.moving_platform(at: (1020, 260), size: (135, 18), axis: "y", range: (150, 320), speed: 80, color: "#c084fc")
+    spawn.coin(at: (1085, 130), points: 250)
+    spawn.enemy(name: "VirusNode_Alpha", at: (1240, 200), range: (1180, 1380), speed: 95, health: 50)
+    spawn.moving_platform(at: (1220, 245), size: (160, 18), axis: "x", range: (1170, 1430), speed: 90, color: "#a855f7")
+    spawn.heart(at: (1310, 190), heal: 40)
+    spawn.orb(at: (1510, 210), power: 580, color: "#38bdf8")
+    spawn.teleporter(at: (1620, 160), to: (1780, 280), label: "SALTO AL MUNDO ROTO", color: "#00f5d4")
+    spawn.checkpoint(at: (1760, 332), label: "CP-2: MUNDO ROTO")
+
+    # ═══════════════════════════════════════════════════════════════════
+    # ⚡ ESCENARIO 3: EL MUNDO ROTO & LOS 760 GOLPES (1750 - 2550 px)
+    # ═══════════════════════════════════════════════════════════════════
+    spawn.pyramid3d(name: "FRAGMENTO ROTO 3D", at: (2150, 130), z: 120, size: 54, speed: 1.4, color: "#f59e0b")
+    spawn.platform(at: (1820, 310), size: (150, 18), color: "#06b6d4")
+    spawn.breakable(at: (1990, 230), size: (34, 80), health: 50, points: 200, color: "#f59e0b")
+    spawn.moving_platform(at: (2050, 265), size: (140, 18), axis: "x", range: (2020, 2260), speed: 105, color: "#06b6d4")
+    spawn.saw(at: (2140, 365), radius: 20, axis: "x", range: (2040, 2280), speed: 130, damage: 30, color: "#f43f5e")
+    spawn.laser_hazard(at: (2300, 180), size: (12, 130), interval: 1.5, damage: 30, color: "#f43f5e")
+    spawn.platform(at: (2330, 230), size: (160, 18), color: "#38bdf8")
+    spawn.powerup(type: "overdrive", at: (2410, 180), label: "760 GOLPES", color: "#ef4444")
+    spawn.heart(at: (2460, 180), heal: 50)
+    spawn.checkpoint(at: (2530, 332), label: "CP-3: ARENA 760 GOLPES")
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 👹 ESCENARIO 4: ARENA FINAL — FORKBOT MONSTRUO VS. TITÁN BLUELINE
+    # ═══════════════════════════════════════════════════════════════════
+    spawn.cube3d(name: " HIPERCUBO BLUELINE", at: (2860, 125), z: 115, size: 60, speed: 1.9, color: "#ef4444")
+    spawn.pad(at: (2600, 380), power: 680)
+    spawn.platform(at: (2660, 235), size: (140, 18), color: "#ef4444")
+    spawn.platform(at: (2880, 205), size: (140, 18), color: "#ef4444")
+    spawn.boss(name: "TITÁN BLUELINE", at: (2860, 316), size: (58, 76), range: (2620, 3040), speed: 95, health: 450, fire_rate: 1.65, color: "#ef4444")
+    spawn.portal(at: (3100, 324), label: "FIN DE LA PESADILLA")

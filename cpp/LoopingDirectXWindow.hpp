@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "LoopingNativWindow.hpp"
+
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -257,7 +259,61 @@ struct DirectXWindowSpec {
     std::vector<std::pair<std::string, std::string>> init_vars;
     bool custom_ui_mode = false;
     std::vector<DxDrawOp> draw_ops;
+    NativWindowStyle style;
 };
+
+// Topmost interactive op (button, chip or invisible hotzone) under a point, in window coordinates.
+inline const DxDrawOp* nw_hit_test(const std::vector<DxDrawOp>& ops, double x, double y) {
+    for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+        if (it->op != "button" && it->op != "chip" && it->op != "hotzone") continue;
+        const bool chip = it->op == "chip";
+        const double w = chip ? std::max(72.0, it->text.size() * 8.5 + 28.0) : it->w;
+        const double h = chip ? 30.0 : it->h;
+        if (NwRect{it->x, it->y, w, h}.contains(x, y)) return &*it;
+    }
+    return nullptr;
+}
+
+// Pointer state machine shared by every live backend.
+// kind: move | press | release | scroll | exit. A press and release over the same
+// interactive op fires "action"; anywhere else it fires "click".
+inline void nw_pointer_event(NwLiveHost& host, const std::vector<DxDrawOp>& ops, const std::string& kind,
+                             double x, double y, double dx = 0, double dy = 0) {
+    if (!host.state || !host.dispatch) return;
+    NwLiveState& st = *host.state;
+    const bool outside = kind == "exit";
+    if (outside && st.mouse_down) return; // a drag keeps the pointer until release
+    st.mouse_x = outside ? -1.0 : x;
+    st.mouse_y = outside ? -1.0 : y;
+    const DxDrawOp* hit = outside ? nullptr : nw_hit_test(ops, x, y);
+    const std::string now = hit ? (hit->action.empty() ? hit->text : hit->action) : "";
+    auto send = [&](const std::string& n, const std::string& id) {
+        NwEvent e;
+        e.name = n; e.id = id; e.x = x; e.y = y; e.dx = dx; e.dy = dy;
+        host.dispatch(e);
+    };
+    if (now != st.hovered) {
+        const std::string old = st.hovered;
+        st.hovered = now;
+        if (!old.empty()) send("leave", old);
+        if (!now.empty()) send("enter", now);
+    }
+    if (kind == "press") {
+        st.mouse_down = true;
+        st.pressed = now;
+        send("press", now);
+    } else if (kind == "release") {
+        const std::string pressed = st.pressed;
+        st.mouse_down = false;
+        st.pressed.clear();
+        send("release", now);
+        if (pressed == now) send(now.empty() ? "click" : "action", now);
+    } else if (kind == "scroll") {
+        send("scroll", now);
+    } else if (kind == "move") {
+        send(st.mouse_down ? "drag" : "move", now);
+    }
+}
 
 inline std::string dxwin_escape(const std::string& in) {
     std::string out;
@@ -350,6 +406,27 @@ inline bool save_dxwin_file(const std::string& path, const DirectXWindowSpec& sp
     meta("scenario_accent", spec.scenario_accent);
     meta("header_text", spec.header_text);
     meta("custom_ui_mode", spec.custom_ui_mode ? "1" : "0");
+    {
+        const NativWindowStyle& st = spec.style;
+        meta("nw_chrome", st.chrome);
+        meta("nw_shape", st.shape);
+        meta("nw_shape_radius", std::to_string(st.shape_radius));
+        meta("nw_shape_path", st.shape_path);
+        meta("nw_material", st.material);
+        meta("nw_level", st.level);
+        meta("nw_appearance", st.appearance);
+        meta("nw_cursor", st.cursor);
+        meta("nw_place", st.place);
+        meta("nw_transparent", st.transparent ? "1" : "0");
+        meta("nw_shadow", st.shadow ? "1" : "0");
+        meta("nw_resizable", st.resizable ? "1" : "0");
+        meta("nw_escape", st.escape_closes ? "1" : "0");
+        meta("nw_opacity", std::to_string(st.opacity));
+        meta("nw_fps", std::to_string(st.fps));
+        for (const auto& r : st.drag_regions) {
+            out << "NWDRAG|" << r.x << "|" << r.y << "|" << r.w << "|" << r.h << "\n";
+        }
+    }
 
     for (const auto& op : spec.draw_ops) {
         out << "DN|" << dxwin_escape(op.op) << "|" << op.x << "|" << op.y << "|"
@@ -495,6 +572,23 @@ inline bool load_dxwin_file(const std::string& path, DirectXWindowSpec& spec) {
             else if (k == "scenario_accent") spec.scenario_accent = v;
             else if (k == "header_text") spec.header_text = v;
             else if (k == "custom_ui_mode") spec.custom_ui_mode = (v == "1");
+            else if (k == "nw_chrome") spec.style.chrome = v;
+            else if (k == "nw_shape") spec.style.shape = v;
+            else if (k == "nw_shape_radius") spec.style.shape_radius = to_d(v, 0);
+            else if (k == "nw_shape_path") spec.style.shape_path = v;
+            else if (k == "nw_material") spec.style.material = v;
+            else if (k == "nw_level") spec.style.level = v;
+            else if (k == "nw_appearance") spec.style.appearance = v;
+            else if (k == "nw_cursor") spec.style.cursor = v;
+            else if (k == "nw_place") spec.style.place = v;
+            else if (k == "nw_transparent") spec.style.transparent = (v == "1");
+            else if (k == "nw_shadow") spec.style.shadow = (v == "1");
+            else if (k == "nw_resizable") spec.style.resizable = (v == "1");
+            else if (k == "nw_escape") spec.style.escape_closes = (v == "1");
+            else if (k == "nw_opacity") spec.style.opacity = to_d(v, 1.0);
+            else if (k == "nw_fps") spec.style.fps = to_d(v, 60.0);
+        } else if (f[0] == "NWDRAG" && f.size() >= 5) {
+            spec.style.drag_regions.push_back({to_d(f[1]), to_d(f[2]), to_d(f[3]), to_d(f[4])});
         } else if (f[0] == "DN" && f.size() >= 17) {
             DxDrawOp op;
             op.op = f[1];

@@ -193,10 +193,16 @@ public:
                 lines.push_back(rl);
             }
         }
-        std::vector<std::shared_ptr<Stmt>> statements;
         size_t line_idx = 0;
+        return parse_lines(lines, line_idx);
+    }
 
-        while (line_idx < lines.size()) {
+    // Parse up to `limit` statements starting at lines[line_idx], which ends up after the last one
+    std::vector<std::shared_ptr<Stmt>> parse_lines(std::vector<std::string>& lines, size_t& line_idx,
+                                                   size_t limit = std::string::npos) {
+        std::vector<std::shared_ptr<Stmt>> statements;
+
+        for (size_t count = 0; count < limit && line_idx < lines.size(); ++count) {
             std::string raw_line = lines[line_idx];
             replace_all(raw_line, "“", "\"");
             replace_all(raw_line, "”", "\"");
@@ -207,6 +213,10 @@ public:
 
             if (line.empty() || line.rfind("#", 0) == 0 || line.rfind("//", 0) == 0 || line == "}" || line == "end") {
                 continue;
+            }
+            if (line != "!exec" && line.rfind("!exec ", 0) != 0 && line.rfind("!exec\t", 0) != 0) {
+                line = trim(strip_trailing_comment(line));
+                if (line.empty()) continue;
             }
 
             // 1. C# multiline block: cs! { ... } OR csharp! { ... } OR cs { ... } OR csharp { ... } OR cs:begin ... cs:end
@@ -691,41 +701,21 @@ public:
             }
 
             // 1e. Try / Catch Block: try { ... } catch (err) { ... }
-            if (line == "try {" || line == "try:" || line == "try") {
-                std::vector<std::string> try_lines;
+            if (line == "try:" || line == "try" || line.rfind("try {", 0) == 0 || line.rfind("try{", 0) == 0) {
+                auto try_lines = collect_block(lines, line_idx, line, find_block_open(line), "catch");
                 std::vector<std::string> catch_lines;
                 std::string err_var = "error";
-                bool in_catch = false;
 
-                while (line_idx < lines.size()) {
-                    std::string next_raw = lines[line_idx++];
-                    std::string next_t = trim(next_raw);
-                    if (!in_catch && (next_t.rfind("} catch", 0) == 0 || next_t.rfind("catch", 0) == 0)) {
-                        in_catch = true;
-                        std::regex catch_r(R"(catch\s*\(?\s*([A-Za-z0-9_]+)\s*\)?)");
-                        std::smatch cm;
-                        if (std::regex_search(next_t, cm, catch_r)) {
-                            err_var = cm[1];
-                        }
-                        continue;
+                if (line_idx < lines.size() && starts_with_word(trim(lines[line_idx]), "catch")) {
+                    std::string c_line = trim(lines[line_idx++]);
+                    size_t c_open = find_block_open(c_line);
+                    std::string c_head = c_line.substr(0, c_open);
+                    std::regex catch_r(R"(catch\s*\(?\s*([A-Za-z0-9_]+)\s*\)?)");
+                    std::smatch cm;
+                    if (std::regex_search(c_head, cm, catch_r)) {
+                        err_var = cm[1];
                     }
-                    if (next_t == "}" || next_t == "end") {
-                        if (in_catch) break;
-                        // Check if next line is catch
-                        if (line_idx < lines.size() && trim(lines[line_idx]).rfind("catch", 0) == 0) {
-                            std::string c_line = trim(lines[line_idx++]);
-                            in_catch = true;
-                            std::regex catch_r(R"(catch\s*\(?\s*([A-Za-z0-9_]+)\s*\)?)");
-                            std::smatch cm;
-                            if (std::regex_search(c_line, cm, catch_r)) {
-                                err_var = cm[1];
-                            }
-                            continue;
-                        }
-                        break;
-                    }
-                    if (in_catch) catch_lines.push_back(next_raw);
-                    else try_lines.push_back(next_raw);
+                    catch_lines = collect_block(lines, line_idx, c_line, c_open);
                 }
 
                 Parser p_try(join_lines(try_lines));
@@ -738,8 +728,9 @@ public:
             if (line.rfind("fn ", 0) == 0 || line.rfind("fun ", 0) == 0 || 
                 line.rfind("function ", 0) == 0 || line.rfind("def ", 0) == 0) {
                 
+                size_t fn_open = find_block_open(line);
                 // One-line arrow body: fn add(a, b = 10) => a + b
-                if (line.find("=>") != std::string::npos) {
+                if (line.find("=>") < fn_open) {
                     auto arrow = line.find("=>");
                     std::string head = trim(line.substr(0, arrow));
                     std::string body_expr = trim(line.substr(arrow + 2));
@@ -784,26 +775,7 @@ public:
                             defs.push_back(nullptr);
                         }
                     }
-                    std::vector<std::string> body_lines;
-                    int brace_depth = (line.find('{') != std::string::npos) ? 1 : 0;
-                    while (line_idx < lines.size()) {
-                        std::string next = lines[line_idx++];
-                        std::string t = trim(next);
-                        if (brace_depth > 0) {
-                            for (char ch : t) {
-                                if (ch == '{') brace_depth++;
-                                else if (ch == '}') {
-                                    brace_depth--;
-                                    if (brace_depth == 0) break;
-                                }
-                            }
-                            if (brace_depth == 0) break;
-                        } else {
-                            if (t == "}" || t == "end") break;
-                        }
-                        body_lines.push_back(next);
-                    }
-
+                    auto body_lines = collect_block(lines, line_idx, line, fn_open);
                     Parser sub_p(join_lines(body_lines));
                     statements.push_back(std::make_shared<FunctionDefStmt>(fn_name, params, sub_p.parse_script(), defs));
                     continue;
@@ -812,20 +784,6 @@ public:
 
             // 3. For in Range Loop: for (i in 0..5) { ... } / for (i in 0..=5) / for (i in 0..10 step 2)
             if (line.rfind("for ", 0) == 0 || line.rfind("for(", 0) == 0) {
-                // Single line range loop: for (i in 0..5) { ... }
-                std::regex for_range_single(R"(for\s*\(?\s*([A-Za-z0-9_]+)\s+in\s+([0-9A-Za-z_\.\-]+)\s*(\.\.=?)\s*([0-9A-Za-z_\.\-]+)(?:\s+step\s+([0-9A-Za-z_\.\-]+))?\s*\)?\s*\{\s*(.*?)\s*\}\s*$)");
-                std::smatch sm;
-                if (std::regex_search(line, sm, for_range_single)) {
-                    std::string var_name = sm[1];
-                    auto start_expr = parse_single_expr(sm[2]);
-                    bool inc = (sm[3].str() == "..=");
-                    auto end_expr = parse_single_expr(sm[4]);
-                    std::shared_ptr<Expr> step_e = sm[5].matched ? parse_single_expr(sm[5].str()) : nullptr;
-                    Parser sub_p(sm[6]);
-                    statements.push_back(std::make_shared<ForRangeStmt>(var_name, start_expr, end_expr, sub_p.parse_script(), inc, step_e));
-                    continue;
-                }
-
                 std::regex for_r(R"(for\s*\(?\s*([A-Za-z0-9_]+)\s+in\s+([0-9A-Za-z_\.\-]+)\s*(\.\.=?)\s*([0-9A-Za-z_\.\-]+)(?:\s+step\s+([0-9A-Za-z_\.\-]+))?\s*\)?\s*\{?)");
                 std::smatch m;
                 if (std::regex_search(line, m, for_r)) {
@@ -834,58 +792,28 @@ public:
                     bool inc = (m[3].str() == "..=");
                     auto end_expr = parse_single_expr(m[4]);
                     std::shared_ptr<Expr> step_e = m[5].matched ? parse_single_expr(m[5].str()) : nullptr;
-                    std::vector<std::string> body_lines;
-
-                    int b_depth = 1;
-                    while (line_idx < lines.size()) {
-                        std::string next = lines[line_idx++];
-                        std::string t = trim(next);
-                        if (t == "{" || (!t.empty() && t.back() == '{' && t.front() != '#' && t.rfind("//", 0) != 0)) b_depth++;
-                        if (t == "}" || t == "end") {
-                            b_depth--;
-                            if (b_depth == 0) break;
-                        }
-                        body_lines.push_back(next);
-                    }
-
+                    auto body_lines = collect_block(lines, line_idx, line, find_block_open(line));
                     Parser sub_p(join_lines(body_lines));
                     statements.push_back(std::make_shared<ForRangeStmt>(var_name, start_expr, end_expr, sub_p.parse_script(), inc, step_e));
                     continue;
                 }
 
                 // 3b. For in Collection: single line or multiline
-                std::regex for_each_single_paren(R"(^\s*for\s*\(\s*([A-Za-z0-9_]+)\s+in\s+(.+?)\s*\)\s*\{\s*(.*?)\s*\}\s*$)");
-                std::regex for_each_single_plain(R"(^\s*for\s+([A-Za-z0-9_]+)\s+in\s+(.+?)\s*\{\s*(.*?)\s*\}\s*$)");
-                std::smatch sfem;
-                if (std::regex_search(line, sfem, for_each_single_paren) || std::regex_search(line, sfem, for_each_single_plain)) {
-                    std::string var_name = sfem[1];
-                    auto coll_expr = parse_single_expr(trim(sfem[2]));
-                    std::string inner_body = sfem[3];
-                    Parser sub_p(inner_body);
-                    statements.push_back(std::make_shared<ForEachStmt>(var_name, coll_expr, sub_p.parse_script()));
-                    continue;
+                size_t each_open = find_block_open(line);
+                if (each_open != std::string::npos && ends_with_word(trim(line.substr(0, each_open)), "in")) {
+                    // That brace is a map literal (for k in {...} {), the block opens after it
+                    int lit_depth = 1;
+                    size_t lit_end = find_block_close(line, each_open + 1, lit_depth);
+                    each_open = lit_end == std::string::npos ? lit_end : find_block_open(line, lit_end + 1);
                 }
-
+                std::string each_head = line.substr(0, each_open);
                 std::regex for_each_paren(R"(^\s*for\s*\(\s*([A-Za-z0-9_]+)\s+in\s+(.+?)\s*\)\s*(?:\{)?\s*$)");
                 std::regex for_each_plain(R"(^\s*for\s+([A-Za-z0-9_]+)\s+in\s+(.+?)\s*(?:\{)?\s*$)");
                 std::smatch fem;
-                if (std::regex_search(line, fem, for_each_paren) || std::regex_search(line, fem, for_each_plain)) {
+                if (std::regex_search(each_head, fem, for_each_paren) || std::regex_search(each_head, fem, for_each_plain)) {
                     std::string var_name = fem[1];
                     auto coll_expr = parse_single_expr(trim(fem[2]));
-                    std::vector<std::string> body_lines;
-
-                    int b_depth = 1;
-                    while (line_idx < lines.size()) {
-                        std::string next = lines[line_idx++];
-                        std::string t = trim(next);
-                        if (t == "{" || (!t.empty() && t.back() == '{' && t.front() != '#' && t.rfind("//", 0) != 0)) b_depth++;
-                        if (t == "}" || t == "end") {
-                            b_depth--;
-                            if (b_depth == 0) break;
-                        }
-                        body_lines.push_back(next);
-                    }
-
+                    auto body_lines = collect_block(lines, line_idx, line, each_open);
                     Parser sub_p(join_lines(body_lines));
                     statements.push_back(std::make_shared<ForEachStmt>(var_name, coll_expr, sub_p.parse_script()));
                     continue;
@@ -894,28 +822,14 @@ public:
 
             // 4. While loop: while (cond) { ... } OR while cond { ... }
             if (line.rfind("while ", 0) == 0 || line.rfind("while(", 0) == 0) {
-                std::regex wh_regex(R"(while\s*\(?(.*?)\)?\s*\{)");
-                std::smatch m;
-                if (std::regex_search(line, m, wh_regex)) {
-                    std::string cond_str = trim(m[1]);
+                size_t wh_open = find_block_open(line);
+                if (wh_open != std::string::npos) {
+                    std::string cond_str = trim(line.substr(5, wh_open - 5));
                     if (is_enclosed_in_matching_parens(cond_str)) {
                         cond_str = trim(cond_str.substr(1, cond_str.size() - 2));
                     }
                     auto cond_expr = parse_single_expr(cond_str);
-                    std::vector<std::string> body_lines;
-
-                    int b_depth = 1;
-                    while (line_idx < lines.size()) {
-                        std::string next = lines[line_idx++];
-                        std::string t = trim(next);
-                        if (t == "{" || (!t.empty() && t.back() == '{' && t.front() != '#' && t.rfind("//", 0) != 0)) b_depth++;
-                        if (t == "}" || t == "end") {
-                            b_depth--;
-                            if (b_depth == 0) break;
-                        }
-                        body_lines.push_back(next);
-                    }
-
+                    auto body_lines = collect_block(lines, line_idx, line, wh_open);
                     Parser sub_p(join_lines(body_lines));
                     statements.push_back(std::make_shared<WhileStmt>(cond_expr, sub_p.parse_script()));
                     continue;
@@ -924,20 +838,10 @@ public:
 
             // 5. Repeat / Loop count: loop (N) { ... } OR loop N { ... } OR repeat N times { ... }
             if (line.rfind("repeat ", 0) == 0 || line.rfind("loop ", 0) == 0 || line.rfind("loop(", 0) == 0 || line == "loop {") {
+                size_t loop_open = find_block_open(line);
                 // Infinite loop: loop { ... }
-                if (line == "loop {" || line == "loop") {
-                    std::vector<std::string> body_lines;
-                    int b_depth = 1;
-                    while (line_idx < lines.size()) {
-                        std::string next = lines[line_idx++];
-                        std::string t = trim(next);
-                        if (t == "{" || (!t.empty() && t.back() == '{' && t.front() != '#' && t.rfind("//", 0) != 0)) b_depth++;
-                        if (t == "}" || t == "end") {
-                            b_depth--;
-                            if (b_depth == 0) break;
-                        }
-                        body_lines.push_back(next);
-                    }
+                if (trim(line.substr(0, loop_open)) == "loop") {
+                    auto body_lines = collect_block(lines, line_idx, line, loop_open);
                     Parser sub_p(join_lines(body_lines));
                     statements.push_back(std::make_shared<WhileStmt>(std::make_shared<LiteralExpr>(Value(true)), sub_p.parse_script()));
                     continue;
@@ -947,30 +851,27 @@ public:
                 std::smatch m;
                 if (std::regex_search(line, m, loop_regex)) {
                     std::string count_str = m[1];
-                    std::vector<std::string> body_lines;
-
-                    int b_depth = 1;
-                    while (line_idx < lines.size()) {
-                        std::string next = lines[line_idx++];
-                        std::string t = trim(next);
-                        if (t == "{" || (!t.empty() && t.back() == '{' && t.front() != '#' && t.rfind("//", 0) != 0)) b_depth++;
-                        if (t == "}" || t == "end") {
-                            b_depth--;
-                            if (b_depth == 0) break;
-                        }
-                        body_lines.push_back(next);
-                    }
-
+                    auto body_lines = collect_block(lines, line_idx, line, loop_open);
                     Parser sub_p(join_lines(body_lines));
                     statements.push_back(std::make_shared<RepeatStmt>(parse_single_expr(count_str), sub_p.parse_script()));
                     continue;
                 }
             }
 
-            // 6. Block Conditional: if (cond) { ... } else if (cond2) { ... } else { ... }
-            if ((line.rfind("if ", 0) == 0 || line.rfind("if(", 0) == 0) && (line.back() == '{' || line.find('{') != std::string::npos)) {
-                size_t brace_pos = line.find('{');
-                std::string cond_part = trim(line.substr(2, brace_pos - 2));
+            // 6. Single-statement Conditional: if (cond) stmt / if cond -> stmt / if cond then stmt
+            std::string one_cond, one_stmt;
+            if (split_inline_if(line, one_cond, one_stmt)) {
+                // Parsed like any other line, so it can also open its own block
+                lines[--line_idx] = raw_line.substr(0, raw_line.find_first_not_of(" \t")) + one_stmt;
+                auto body = parse_lines(lines, line_idx, 1);
+                statements.push_back(std::make_shared<IfStmt>(parse_single_expr(one_cond), body));
+                continue;
+            }
+
+            // 6b. Block Conditional: if (cond) { ... } else if (cond2) { ... } else { ... }
+            size_t if_open = (line.rfind("if ", 0) == 0 || line.rfind("if(", 0) == 0) ? find_block_open(line) : std::string::npos;
+            if (if_open != std::string::npos) {
+                std::string cond_part = trim(line.substr(2, if_open - 2));
                 if (is_enclosed_in_matching_parens(cond_part)) {
                     cond_part = trim(cond_part.substr(1, cond_part.size() - 2));
                 }
@@ -981,64 +882,21 @@ public:
                     std::vector<std::string> lines;
                 };
                 std::vector<CondBranch> branches;
-                branches.push_back({cond_expr, {}});
+                branches.push_back({cond_expr, collect_block(lines, line_idx, line, if_open, "else")});
 
-                int depth = 1;
-                while (line_idx < lines.size()) {
-                    std::string next = lines[line_idx++];
-                    std::string t_next = trim(next);
-
-                    if (depth == 1 && (t_next.rfind("} else if ", 0) == 0 || t_next.rfind("} else if(", 0) == 0 ||
-                                       t_next.rfind("else if ", 0) == 0 || t_next.rfind("else if(", 0) == 0)) {
-                        size_t eif_pos = t_next.find("else if");
-                        size_t b_pos = t_next.find('{', eif_pos);
-                        std::string c_str = (b_pos != std::string::npos)
-                            ? trim(t_next.substr(eif_pos + 7, b_pos - (eif_pos + 7)))
-                            : trim(t_next.substr(eif_pos + 7));
+                while (branches.back().cond && line_idx < lines.size() && is_else_header(trim(lines[line_idx]))) {
+                    std::string e_line = trim(lines[line_idx++]);
+                    size_t e_open = find_block_open(e_line);
+                    std::string e_head = trim(e_line.substr(4, e_open == std::string::npos ? e_open : e_open - 4));
+                    std::shared_ptr<Expr> e_cond = nullptr;
+                    if (!e_head.empty()) { // else if <cond>
+                        std::string c_str = trim(e_head.substr(2));
                         if (is_enclosed_in_matching_parens(c_str)) {
                             c_str = trim(c_str.substr(1, c_str.size() - 2));
                         }
-                        branches.push_back({parse_single_expr(c_str), {}});
-                        continue;
+                        e_cond = parse_single_expr(c_str);
                     }
-                    if (depth == 1 && (t_next == "} else {" || t_next == "} else" || t_next == "else {" || t_next == "else")) {
-                        branches.push_back({nullptr, {}});
-                        continue;
-                    }
-
-                    if (!t_next.empty() && t_next.front() != '#' && t_next.rfind("//", 0) != 0) {
-                        for (char ch : t_next) {
-                            if (ch == '{') depth++;
-                            else if (ch == '}') depth--;
-                        }
-                    }
-                    if (depth <= 0 || (depth == 1 && t_next == "end")) {
-                        // Check if immediately followed by `else` on next line
-                        if (line_idx < lines.size()) {
-                            std::string peek_t = trim(lines[line_idx]);
-                            if (peek_t.rfind("else if ", 0) == 0 || peek_t.rfind("else if(", 0) == 0) {
-                                line_idx++;
-                                depth = 1;
-                                size_t eif_pos = peek_t.find("else if");
-                                size_t b_pos = peek_t.find('{', eif_pos);
-                                std::string c_str = (b_pos != std::string::npos)
-                                    ? trim(peek_t.substr(eif_pos + 7, b_pos - (eif_pos + 7)))
-                                    : trim(peek_t.substr(eif_pos + 7));
-                                if (is_enclosed_in_matching_parens(c_str)) {
-                                    c_str = trim(c_str.substr(1, c_str.size() - 2));
-                                }
-                                branches.push_back({parse_single_expr(c_str), {}});
-                                continue;
-                            } else if (peek_t == "else {" || peek_t == "else") {
-                                line_idx++;
-                                depth = 1;
-                                branches.push_back({nullptr, {}});
-                                continue;
-                            }
-                        }
-                        break;
-                    }
-                    branches.back().lines.push_back(next);
+                    branches.push_back({e_cond, collect_block(lines, line_idx, e_line, e_open, "else")});
                 }
 
                 // Fold branches from back to front into nested IfStmt nodes
@@ -1269,6 +1127,22 @@ public:
             return std::make_shared<ImportStmt>(mod, "", true);
         }
 
+        // 3c. First-class .loopui bundling inside .loop programs:
+        //     bundle loopui "skin.loopui" | bundle "skin.loopui" | use loopui "skin.loopui" | import loopui "skin.loopui"
+        if (s.rfind("bundle loopui ", 0) == 0 || s.rfind("use loopui ", 0) == 0 || s.rfind("import loopui ", 0) == 0) {
+            size_t pos = s.find("loopui ") + 7;
+            std::string path = trim_quotes(trim(s.substr(pos)));
+            std::vector<std::shared_ptr<Expr>> args = { std::make_shared<LiteralExpr>(Value(path)) };
+            return std::make_shared<ExprStmt>(std::make_shared<CallExpr>("loopui.bundle", args));
+        }
+        if (s.rfind("bundle ", 0) == 0) {
+            std::string path = trim_quotes(trim(s.substr(7)));
+            if (path.size() > 7 && path.substr(path.size() - 7) == ".loopui") {
+                std::vector<std::shared_ptr<Expr>> args = { std::make_shared<LiteralExpr>(Value(path)) };
+                return std::make_shared<ExprStmt>(std::make_shared<CallExpr>("loopui.bundle", args));
+            }
+        }
+
         // 4. Module import: import loop.ui as ui OR use loop::ui OR use module "name"
         if (s.rfind("import ", 0) == 0) {
             std::string rem = trim(s.substr(7));
@@ -1412,39 +1286,6 @@ public:
                 }
             }
             return std::make_shared<WindowStmt>(title, w, h);
-        }
-
-        // 8. Single-line Conditionals:
-        //    if (cond) -> stmt
-        //    if (cond) => stmt
-        //    if cond do stmt
-        //    if cond then stmt
-        if (s.rfind("if ", 0) == 0 || s.rfind("if(", 0) == 0) {
-            std::string cond_part, stmt_part;
-            size_t arrow_pos = s.find("->");
-            if (arrow_pos == std::string::npos) arrow_pos = s.find("=>");
-            if (arrow_pos != std::string::npos) {
-                size_t start = s.rfind("if", 0) == 0 ? (s[2] == '(' ? 2 : 3) : 0;
-                cond_part = trim(s.substr(start, arrow_pos - start));
-                stmt_part = trim(s.substr(arrow_pos + 2));
-            } else {
-                std::regex cr(R"(^if\s+(.*?)\s+(?:then|do)\s+(.*)$)", std::regex_constants::icase);
-                std::smatch m;
-                if (std::regex_search(s, m, cr)) {
-                    cond_part = m[1];
-                    stmt_part = m[2];
-                }
-            }
-            if (!cond_part.empty() && !stmt_part.empty()) {
-                if (is_enclosed_in_matching_parens(cond_part)) {
-                    cond_part = trim(cond_part.substr(1, cond_part.size() - 2));
-                }
-                auto cond_expr = parse_single_expr(cond_part);
-                auto then_stmt = parse_statement_line(stmt_part);
-                std::vector<std::shared_ptr<Stmt>> then_branch;
-                if (then_stmt) then_branch.push_back(then_stmt);
-                return std::make_shared<IfStmt>(cond_expr, then_branch);
-            }
         }
 
         // 9. Output: out(...) / out ... / print(...) / print ... / echo(...)
@@ -2747,43 +2588,15 @@ public:
             return std::make_shared<MapExpr>(entries);
         }
 
-        // 5. Indexing Expression: target[index]
-        if (s.back() == ']' && !is_enclosed_in_matching_brackets(s)) {
-            int b_depth = 0;
-            long long match_idx = -1;
-            bool in_sq = false, in_dq = false;
-            for (long long i = static_cast<long long>(s.size()) - 1; i >= 0; --i) {
-                char c = s[i];
-                if (c == '\'' && !in_dq) in_sq = !in_sq;
-                else if (c == '"' && !in_sq) in_dq = !in_dq;
-                else if (!in_sq && !in_dq) {
-                    if (c == ']') b_depth++;
-                    else if (c == '[') {
-                        b_depth--;
-                        if (b_depth == 0) {
-                            match_idx = i;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (match_idx > 0) {
-                std::string target_part = trim(s.substr(0, match_idx));
-                std::string index_part = trim(s.substr(match_idx + 1, s.size() - match_idx - 2));
-                return std::make_shared<IndexExpr>(parse_single_expr(target_part), parse_single_expr(index_part));
-            }
-        }
-
         // 6. Interpolated String: $"Hello {name}" OR f"..." OR double-quoted "Hello {name}"
         if ((s.front() == '$' || s.front() == 'f') && s.size() >= 3) {
             std::string inner = s.substr(1);
-            if ((inner.front() == '"' && inner.back() == '"') || (inner.front() == '\'' && inner.back() == '\'')) {
+            if (is_whole_string_literal(inner)) {
                 std::string content = unescape_string_literal(inner.substr(1, inner.size() - 2));
                 return std::make_shared<InterpolatedStringExpr>(content);
             }
         }
-        if ((s.front() == '"' && s.back() == '"' && s.size() >= 2) ||
-            (s.front() == '\'' && s.back() == '\'' && s.size() >= 2)) {
+        if (is_whole_string_literal(s)) {
             std::string content = unescape_string_literal(s.substr(1, s.size() - 2));
             if (s.front() == '"') {
                 size_t b_open = content.find('{');
@@ -2871,6 +2684,34 @@ public:
             return std::make_shared<UnaryExpr>("not", parse_single_expr(trim(s.substr(4))));
         }
 
+        // 13b. Indexing Expression: target[index]. Binds tighter than any operator, so it must
+        //      run after them: `a >= L[i]` is a comparison, not an index into `a >= L`.
+        if (s.back() == ']' && !is_enclosed_in_matching_brackets(s)) {
+            int b_depth = 0;
+            long long match_idx = -1;
+            bool in_sq = false, in_dq = false;
+            for (long long i = static_cast<long long>(s.size()) - 1; i >= 0; --i) {
+                char c = s[i];
+                if (c == '\'' && !in_dq) in_sq = !in_sq;
+                else if (c == '"' && !in_sq) in_dq = !in_dq;
+                else if (!in_sq && !in_dq) {
+                    if (c == ']') b_depth++;
+                    else if (c == '[') {
+                        b_depth--;
+                        if (b_depth == 0) {
+                            match_idx = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (match_idx > 0) {
+                std::string target_part = trim(s.substr(0, match_idx));
+                std::string index_part = trim(s.substr(match_idx + 1, s.size() - match_idx - 2));
+                return std::make_shared<IndexExpr>(parse_single_expr(target_part), parse_single_expr(index_part));
+            }
+        }
+
         // 14. Number literal
         if (is_numeric(s)) {
             if (s.find('.') != std::string::npos) {
@@ -2942,6 +2783,162 @@ public:
 
         // Default: Variable Identifier
         return std::make_shared<VariableExpr>(s);
+    }
+
+    static bool starts_with_word(const std::string& s, const std::string& word) {
+        if (s.rfind(word, 0) != 0) return false;
+        return s.size() == word.size() || !(std::isalnum(static_cast<unsigned char>(s[word.size()])) || s[word.size()] == '_');
+    }
+
+    static bool ends_with_word(const std::string& s, const std::string& word) {
+        if (s.size() <= word.size() || s.compare(s.size() - word.size(), word.size(), word) != 0) return false;
+        return std::isspace(static_cast<unsigned char>(s[s.size() - word.size() - 1])) != 0;
+    }
+
+    static bool is_comment(const std::string& trimmed) {
+        return trimmed.rfind("#", 0) == 0 || trimmed.rfind("//", 0) == 0;
+    }
+
+    // "else", "else {...", "else if <cond> {..."
+    static bool is_else_header(const std::string& trimmed) {
+        if (!starts_with_word(trimmed, "else")) return false;
+        std::string rem = trim(trimmed.substr(4));
+        return rem.empty() || rem.front() == '{' || starts_with_word(rem, "if");
+    }
+
+    // First '{' outside quotes, parentheses and brackets, or npos
+    static size_t find_block_open(const std::string& s, size_t from = 0) {
+        char quote = 0;
+        int nest = 0;
+        for (size_t i = from; i < s.size(); ++i) {
+            char c = s[i];
+            if (quote) {
+                if (c == '\\') ++i;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') quote = c;
+            else if (c == '(' || c == '[') nest++;
+            else if (c == ')' || c == ']') nest--;
+            else if (c == '{' && nest <= 0) return i;
+            else if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') break;
+        }
+        return std::string::npos;
+    }
+
+    // Length of `then` or `do` when that whole word is at s[i] and more text follows, else 0
+    static size_t then_or_do(const std::string& s, size_t i) {
+        std::string word;
+        while (i < s.size() && std::isalpha(static_cast<unsigned char>(s[i]))) {
+            word += static_cast<char>(std::tolower(static_cast<unsigned char>(s[i++])));
+        }
+        bool more = i < s.size() && std::isspace(static_cast<unsigned char>(s[i]));
+        return more && (word == "then" || word == "do") ? word.size() : 0;
+    }
+
+    // Whether the text after `if (cond)` is its statement: anything but an operator or a block
+    static bool starts_statement(const std::string& rest) {
+        if (rest.empty() || starts_with_word(rest, "and") || starts_with_word(rest, "or") || then_or_do(rest, 0)) return false;
+        if (rest.front() == '!') return rest.compare(0, 2, "!=") != 0;
+        return std::string("=<>+-*/%^?|&.[(:#{").find(rest.front()) == std::string::npos;
+    }
+
+    // Splits a conditional whose body is one statement: `if cond -> stmt` (or =>), `if cond then
+    // stmt` (or do) and `if (cond) stmt`. In the last one the condition ends where its parenthesis
+    // closes, unless an operator follows: if (a) && (b) -> stmt. Returns false for `if cond {`.
+    static bool split_inline_if(const std::string& s, std::string& cond, std::string& stmt) {
+        if (s.rfind("if ", 0) != 0 && s.rfind("if(", 0) != 0) return false;
+        const std::string rest = trim(s.substr(2));
+        bool first_group = rest.rfind("(", 0) == 0;
+        char quote = 0;
+        int nest = 0;
+        size_t end = std::string::npos, skip = 0; // where the condition ends, separator length
+        for (size_t i = 0; i < rest.size() && end == std::string::npos; ++i) {
+            char c = rest[i];
+            if (quote) {
+                if (c == '\\') ++i;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') quote = c;
+            else if (c == '(' || c == '[') nest++;
+            else if (c == ')' || c == ']') {
+                if (--nest == 0 && first_group) {
+                    first_group = false;
+                    if (starts_statement(trim(rest.substr(i + 1)))) end = i + 1;
+                }
+            } else if (nest <= 0) {
+                if (c == '{') return false;
+                if (rest.compare(i, 2, "->") == 0 || rest.compare(i, 2, "=>") == 0) skip = 2;
+                else if (i > 0 && (rest[i - 1] == ')' || std::isspace(static_cast<unsigned char>(rest[i - 1])))) {
+                    skip = then_or_do(rest, i);
+                }
+                if (skip) end = i;
+            }
+        }
+        if (end == std::string::npos) return false;
+        cond = trim(rest.substr(0, end));
+        stmt = trim(rest.substr(end + skip));
+        return !cond.empty() && !stmt.empty() && stmt.front() != '{';
+    }
+
+    // Tracks brace depth outside quotes and comments; returns where it reaches 0, or npos
+    static size_t find_block_close(const std::string& s, size_t from, int& depth) {
+        char quote = 0;
+        for (size_t i = from; i < s.size(); ++i) {
+            char c = s[i];
+            if (quote) {
+                if (c == '\\') ++i;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') quote = c;
+            else if (c == '{') depth++;
+            else if (c == '}') { if (--depth == 0) return i; }
+            else if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') break;
+        }
+        return std::string::npos;
+    }
+
+    // Collects the body of the block opened by `header` at `open` (npos if it has no '{').
+    // Code sharing a line with either brace is kept: what follows '{' belongs to the body and
+    // what follows the closing '}' goes back to `lines[idx]`, so one-line blocks work the same
+    // as multiline ones. `stop_word` ("else"/"catch") also ends the block at its own depth.
+    static std::vector<std::string> collect_block(std::vector<std::string>& lines, size_t& idx,
+                                                  const std::string& header, size_t open,
+                                                  const std::string& stop_word = "") {
+        std::vector<std::string> body;
+        if (open != std::string::npos) {
+            std::string rest = trim(header.substr(open + 1));
+            if (!rest.empty() && !is_comment(rest)) lines[--idx] = rest;
+        } else if (idx < lines.size() && trim(lines[idx]) == "{") {
+            idx++;
+        }
+        int depth = 1;
+        while (idx < lines.size()) {
+            const std::string next = lines[idx++];
+            const std::string t = trim(next);
+            if (is_comment(t)) {
+                body.push_back(next);
+                continue;
+            }
+            if (depth == 1 && ((stop_word == "else" && is_else_header(t)) ||
+                               (stop_word == "catch" && starts_with_word(t, "catch")))) {
+                idx--;
+                break;
+            }
+            if (t == "end") {
+                if (--depth == 0) break;
+                body.push_back(next);
+                continue;
+            }
+            size_t close = find_block_close(next, 0, depth);
+            if (close == std::string::npos) {
+                body.push_back(next);
+                continue;
+            }
+            std::string before = next.substr(0, close);
+            if (!trim(before).empty()) body.push_back(before);
+            std::string rest = trim(next.substr(close + 1));
+            while (!rest.empty() && rest.front() == ';') rest = trim(rest.substr(1));
+            if (!rest.empty() && !is_comment(rest)) lines[--idx] = rest;
+            break;
+        }
+        return body;
     }
 
     static ParsedArgs parse_call_args(const std::string& raw) {
@@ -3082,6 +3079,21 @@ public:
         return args;
     }
 
+    static std::string strip_trailing_comment(const std::string& raw) {
+        bool in_quotes = false;
+        char quote_char = 0;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            char c = raw[i];
+            if ((c == '"' || c == '\'') && (i == 0 || raw[i - 1] != '\\')) {
+                if (!in_quotes) { in_quotes = true; quote_char = c; }
+                else if (quote_char == c) { in_quotes = false; }
+            } else if (!in_quotes && c == '/' && i + 1 < raw.size() && raw[i + 1] == '/') {
+                return raw.substr(0, i);
+            }
+        }
+        return raw;
+    }
+
     static std::vector<std::string> split_semicolons(const std::string& raw) {
         std::vector<std::string> stmts;
         std::string curr;
@@ -3123,6 +3135,30 @@ public:
             }
         }
         return {s};
+    }
+
+    // True for "text", false for "a" + x + "b". Loose inner quotes such as "v {m["k"]}" still
+    // count as one literal: only a closing quote followed by a binary operator splits it.
+    static bool is_whole_string_literal(const std::string& s) {
+        if (s.size() < 2 || (s.front() != '"' && s.front() != '\'') || s.back() != s.front()) return false;
+        char quote = 0;
+        for (size_t i = 0; i + 1 < s.size(); ++i) {
+            char c = s[i];
+            if (!quote) {
+                if (c == '"' || c == '\'') quote = c;
+                continue;
+            }
+            if (c == '\\') { ++i; continue; }
+            if (c != quote) continue;
+            quote = 0;
+            std::string rest = trim(s.substr(i + 1));
+            for (const char* op : {"+", "-", "*", "/", "%", "^", "==", "!=", "<", ">", "&&", "||", "and ", "or "}) {
+                if (rest.rfind(op, 0) == 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     static bool is_enclosed_in_matching_parens(const std::string& s) {

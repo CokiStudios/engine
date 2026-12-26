@@ -1006,6 +1006,7 @@ public:
     std::vector<std::pair<std::string, std::string>> init_vars;
     bool custom_ui_mode = false;
     std::vector<DxDrawOp> draw_ops;
+    NativWindowStyle style;
 
     DynamicWindow& add_draw_op(const DxDrawOp& op) {
         custom_ui_mode = true;
@@ -3318,6 +3319,7 @@ if __name__ == '__main__':
         dx.init_vars = init_vars;
         dx.custom_ui_mode = custom_ui_mode || !draw_ops.empty();
         dx.draw_ops = draw_ops;
+        dx.style = style;
 
         for (const auto& c : cards) {
             dx.cards.push_back({c.title, c.text, c.badge, c.icon, c.x, c.y, c.width, c.height, c.raw_title, c.raw_text});
@@ -4654,6 +4656,43 @@ public:
         return true;
     }
 
+    // Auto-inline external .loopui files referenced via `bundle loopui "x.loopui"` or `loopui.bundle("x.loopui")`
+    // Auto-incrusta archivos .loopui externos en binarios compilados (.loopb / Invis. Compile)
+    static std::string inline_bundled_loopui_sources(const std::string& raw_src, const std::string& input_path) {
+        std::string base_dir = ".";
+        size_t slash = input_path.find_last_of("/\\");
+        if (slash != std::string::npos) base_dir = input_path.substr(0, slash);
+
+        std::istringstream iss(raw_src);
+        std::ostringstream out;
+        std::string line;
+        std::regex re_bundle(R"(^\s*(?:bundle\s+loopui|use\s+loopui|import\s+loopui|bundle|loopui\.bundle|loopui\.load)\s*\(?\s*["']([^"']+\.loopui)["']\s*\)?\s*$)");
+        while (std::getline(iss, line)) {
+            std::smatch m;
+            if (std::regex_match(line, m, re_bundle)) {
+                std::string rel = m[1].str();
+                std::ifstream lf(base_dir + "/" + rel);
+                if (!lf.is_open()) lf.open(rel);
+                if (lf.is_open()) {
+                    std::ostringstream lbuf;
+                    lbuf << lf.rdbuf();
+                    std::string esc;
+                    for (char c : lbuf.str()) {
+                        if (c == '\\') esc += "\\\\";
+                        else if (c == '"') esc += "\\\"";
+                        else if (c == '\n') esc += "\\n";
+                        else if (c == '\r') continue;
+                        else esc.push_back(c);
+                    }
+                    out << "loopui.inline(\"" << esc << "\")\n";
+                    continue;
+                }
+            }
+            out << line << "\n";
+        }
+        return out.str();
+    }
+
     // Compiles a file to a target binary artifact
     static bool compile_file(const std::string& input_path, 
                              const std::string& target_name, 
@@ -4672,7 +4711,7 @@ public:
             }
             std::stringstream buffer;
             buffer << file.rdbuf();
-            source_code = buffer.str();
+            source_code = inline_bundled_loopui_sources(buffer.str(), input_path);
         }
 
         std::string out_file = output_path;

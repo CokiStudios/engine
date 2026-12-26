@@ -1,9 +1,11 @@
 #include "LoopingMacWindow.hpp"
+#include "NativBuffer.hpp"
 
 #if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE) && !defined(LOOPING_NO_SUBPROCESS)
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 
 #include <algorithm>
 #include <array>
@@ -1346,99 +1348,307 @@ void play_pcm_tone_macos(double freq_hz, double duration_ms) {
 
 @end
 
-// ── DrawNative Freeform Custom Native UI View (Zero Forced Template Chrome) ──
-@interface LoopingDrawNativeView : NSView
-@property (nonatomic, assign) const looping::DirectXWindowSpec* spec;
-@property (nonatomic, assign) NSPoint mousePos;
-@property (nonatomic, strong) NSString* toastText;
-@property (nonatomic, strong) NSTimer* toastTimer;
-@end
+// =============================================================================
+// NativWindow renderer: DrawNative ops + vector paths, paints, type and state
+// =============================================================================
+namespace looping {
+namespace mac_native {
+namespace {
 
-@implementation LoopingDrawNativeView
+struct NwDrawState {
+    std::string family;
+    std::string weight = "regular";
+    std::string align = "left";
+    double tracking = 0.0;
+    bool italic = false;
+    bool shadow = false;
+};
 
-- (BOOL)isFlipped { return YES; }
-- (BOOL)acceptsFirstResponder { return YES; }
-
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    for (NSTrackingArea* a in self.trackingAreas) [self removeTrackingArea:a];
-    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
-    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil]];
+NSFontWeight nw_system_weight(const std::string& w) {
+    if (w == "thin") return NSFontWeightThin;
+    if (w == "light") return NSFontWeightLight;
+    if (w == "medium") return NSFontWeightMedium;
+    if (w == "semibold") return NSFontWeightSemibold;
+    if (w == "bold") return NSFontWeightBold;
+    if (w == "heavy") return NSFontWeightHeavy;
+    if (w == "black") return NSFontWeightBlack;
+    return NSFontWeightRegular;
 }
 
-- (void)mouseMoved:(NSEvent*)event {
-    self.mousePos = [self convertPoint:[event locationInWindow] fromView:nil];
-    [self setNeedsDisplay:YES];
+NSInteger nw_manager_weight(const std::string& w) { // NSFontManager uses 0..15, 5 = regular
+    if (w == "thin") return 2;
+    if (w == "light") return 3;
+    if (w == "medium") return 6;
+    if (w == "semibold") return 8;
+    if (w == "bold") return 9;
+    if (w == "heavy") return 10;
+    if (w == "black") return 11;
+    return 5;
 }
 
-- (void)mouseDown:(NSEvent*)event {
-    if (!_spec) return;
-    NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
-    CGFloat sx = self.bounds.size.width / std::max(1.0, _spec->width);
-    CGFloat sy = self.bounds.size.height / std::max(1.0, _spec->height);
-    CGFloat lx = pt.x / std::max<CGFloat>(0.1, sx);
-    CGFloat ly = pt.y / std::max<CGFloat>(0.1, sy);
-
-    for (auto it = _spec->draw_ops.rbegin(); it != _spec->draw_ops.rend(); ++it) {
-        const auto& op = *it;
-        if (op.op == "button" || op.op == "chip") {
-            double bw = op.op == "chip" ? std::max(72.0, op.text.size() * 8.5 + 28.0) : op.w;
-            double bh = op.op == "chip" ? 30.0 : op.h;
-            if (lx >= op.x && lx <= op.x + bw && ly >= op.y && ly <= op.y + bh) {
-                looping::mac_native::play_pcm_tone_macos(660.0, 55.0);
-                std::string act = op.action.empty() ? op.text : op.action;
-                self.toastText = [NSString stringWithFormat:@"[DrawNative] %@",
-                                  [NSString stringWithUTF8String:act.c_str()] ?: @"Action"];
-                [self.toastTimer invalidate];
-                __weak LoopingDrawNativeView* weakSelf = self;
-                self.toastTimer = [NSTimer scheduledTimerWithTimeInterval:3.2 repeats:NO block:^(NSTimer* _Nonnull t) {
-                    (void)t;
-                    weakSelf.toastText = nil;
-                    [weakSelf setNeedsDisplay:YES];
-                }];
-                [self setNeedsDisplay:YES];
-                return;
-            }
-        }
+// family: "" (system), serif, rounded, mono, an installed family or face name, or a .ttf / .otf path.
+NSFont* nw_font(double size, const std::string& weight, const std::string& family, bool italic) {
+    const CGFloat fsz = std::max(8.0, size);
+    if (family.empty() && !italic) {
+        if (weight == "mono") return [NSFont monospacedSystemFontOfSize:fsz weight:NSFontWeightMedium];
+        return [NSFont systemFontOfSize:fsz weight:nw_system_weight(weight)];
     }
-}
+    static NSMutableDictionary<NSString*, NSFont*>* cache = [NSMutableDictionary dictionary];
+    // Animated type sizes would otherwise grow the cache for as long as the window is open.
+    if (cache.count > 512) [cache removeAllObjects];
+    NSString* key = [NSString stringWithFormat:@"%.2f|%s|%s|%d", fsz, weight.c_str(), family.c_str(), italic ? 1 : 0];
+    if (NSFont* hit = cache[key]) return hit;
 
-- (void)keyDown:(NSEvent*)event {
-    if ([event keyCode] == 53) { // Esc
-        [NSApp terminate:nil];
+    NSFont* font = nil;
+    NSString* fam = [NSString stringWithUTF8String:family.c_str()] ?: @"";
+    NSString* ext = fam.pathExtension.lowercaseString;
+    if (family == "serif" || family == "rounded" || family == "mono" || family.empty()) {
+        NSFont* base = [NSFont systemFontOfSize:fsz weight:nw_system_weight(weight)];
+        NSFontDescriptor* d = base.fontDescriptor;
+        if (family == "serif") d = [d fontDescriptorWithDesign:NSFontDescriptorSystemDesignSerif] ?: d;
+        if (family == "rounded") d = [d fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded] ?: d;
+        if (family == "mono" || weight == "mono") d = [d fontDescriptorWithDesign:NSFontDescriptorSystemDesignMonospaced] ?: d;
+        font = [NSFont fontWithDescriptor:d size:fsz] ?: base;
+    } else if ([ext isEqualToString:@"ttf"] || [ext isEqualToString:@"otf"] || [ext isEqualToString:@"ttc"]) {
+        NSURL* url = [NSURL fileURLWithPath:fam.stringByExpandingTildeInPath];
+        NSArray* descs = CFBridgingRelease(CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url));
+        if (descs.count > 0) font = [NSFont fontWithDescriptor:(NSFontDescriptor*)descs[0] size:fsz];
+    } else {
+        font = [[NSFontManager sharedFontManager] fontWithFamily:fam
+                                                          traits:italic ? NSItalicFontMask : 0
+                                                          weight:nw_manager_weight(weight)
+                                                            size:fsz];
+        if (!font) font = [NSFont fontWithName:fam size:fsz];
     }
+    if (!font) font = [NSFont systemFontOfSize:fsz weight:nw_system_weight(weight)];
+    if (italic) font = [[NSFontManager sharedFontManager] convertFont:font toHaveTrait:NSItalicFontMask] ?: font;
+    cache[key] = font;
+    return font;
 }
 
-- (void)drawRect:(NSRect)dirtyRect {
-    [super drawRect:dirtyRect];
-    if (!_spec) return;
-    using namespace looping::mac_native;
+// Caller releases.
+CGPathRef nw_create_path(const std::string& d) CF_RETURNS_RETAINED;
+CGPathRef nw_create_path(const std::string& d) {
+    CGMutablePathRef p = CGPathCreateMutable();
+    for (const auto& s : nw_parse_path(d)) {
+        if (s.cmd == 'M') CGPathMoveToPoint(p, nullptr, s.v[0], s.v[1]);
+        else if (s.cmd == 'L') CGPathAddLineToPoint(p, nullptr, s.v[0], s.v[1]);
+        else if (s.cmd == 'C') CGPathAddCurveToPoint(p, nullptr, s.v[0], s.v[1], s.v[2], s.v[3], s.v[4], s.v[5]);
+        else if (s.cmd == 'Z' && !CGPathIsEmpty(p)) CGPathCloseSubpath(p);
+    }
+    return p;
+}
 
+// Paints `box` with a gradient; the caller has already clipped to the shape.
+void nw_draw_gradient(CGContextRef ctx, const NwPaint& paint, CGRect box, CGFloat alpha) {
+    NSMutableArray* colors = [NSMutableArray array];
+    std::vector<CGFloat> locs;
+    for (const auto& st : paint.stops) {
+        [colors addObject:(__bridge id)nscolor_from_hex(st.first, alpha).CGColor];
+        locs.push_back(st.second);
+    }
+    CGGradientRef g = CGGradientCreateWithColors(nullptr, (__bridge CFArrayRef)colors, locs.data());
+    if (!g) return;
+    const CGGradientDrawingOptions opts = kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation;
+    const CGPoint c = CGPointMake(CGRectGetMidX(box), CGRectGetMidY(box));
+    if (paint.kind == NwPaint::Radial) {
+        CGContextDrawRadialGradient(ctx, g, c, 0, c, std::max(box.size.width, box.size.height) * 0.5, opts);
+    } else {
+        const double a = paint.angle * M_PI / 180.0, ca = std::cos(a), sa = std::sin(a);
+        const double half = std::abs(box.size.width * 0.5 * ca) + std::abs(box.size.height * 0.5 * sa);
+        CGContextDrawLinearGradient(ctx, g, CGPointMake(c.x - ca * half, c.y - sa * half),
+                                    CGPointMake(c.x + ca * half, c.y + sa * half), opts);
+    }
+    CGGradientRelease(g);
+}
+
+// Fills or strokes a path with a solid color or a gradient.
+void nw_paint_path(CGContextRef ctx, CGPathRef path, const std::string& raw, bool stroke, bool shadow) {
+    if (raw.empty() || CGPathIsEmpty(path)) return;
+    const NwPaint paint = nw_parse_paint(raw);
+    if (paint.kind == NwPaint::Solid) {
+        CGColorRef c = nscolor_from_hex(paint.stops[0].first, 1.0).CGColor;
+        CGContextAddPath(ctx, path);
+        if (stroke) { CGContextSetStrokeColorWithColor(ctx, c); CGContextStrokePath(ctx); }
+        else        { CGContextSetFillColorWithColor(ctx, c);   CGContextFillPath(ctx); }
+        return;
+    }
+    // Clipping would cut the shadow off, so the shape goes through a layer that casts it.
+    CGContextSaveGState(ctx);
+    if (shadow) CGContextBeginTransparencyLayer(ctx, nullptr);
+    CGContextAddPath(ctx, path);
+    if (stroke) CGContextReplacePathWithStrokedPath(ctx);
+    const CGRect box = CGContextGetPathBoundingBox(ctx);
+    if (!CGRectIsEmpty(box)) {
+        CGContextClip(ctx);
+        nw_draw_gradient(ctx, paint, box, 1.0);
+    }
+    if (shadow) CGContextEndTransparencyLayer(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+void nw_fill(NSBezierPath* path, const std::string& raw, CGFloat alpha, bool shadow) {
+    if (raw.rfind("linear(", 0) != 0 && raw.rfind("radial(", 0) != 0) {
+        [nscolor_from_hex(raw, alpha) setFill];
+        [path fill];
+        return;
+    }
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
-    CGFloat baseW = std::max(320.0, _spec->width);
-    CGFloat baseH = std::max(240.0, _spec->height);
-    CGFloat sx = self.bounds.size.width / baseW;
-    CGFloat sy = self.bounds.size.height / baseH;
+    CGContextSaveGState(ctx);
+    if (shadow) CGContextBeginTransparencyLayer(ctx, nullptr);
+    [path addClip];
+    nw_draw_gradient(ctx, nw_parse_paint(raw), NSRectToCGRect(path.bounds), alpha);
+    if (shadow) CGContextEndTransparencyLayer(ctx);
+    CGContextRestoreGState(ctx);
+}
 
-    // Background fill
-    [nscolor_from_hex(_spec->bg_color, 1.0) setFill];
-    NSRectFill(self.bounds);
+CGBlendMode nw_blend_mode(const std::string& m) {
+    if (m == "add" || m == "plus") return kCGBlendModePlusLighter;
+    if (m == "screen") return kCGBlendModeScreen;
+    if (m == "multiply") return kCGBlendModeMultiply;
+    if (m == "overlay") return kCGBlendModeOverlay;
+    if (m == "difference") return kCGBlendModeDifference;
+    if (m == "erase") return kCGBlendModeDestinationOut;
+    return kCGBlendModeNormal;
+}
+
+// Drawing state and vector ops. Returns false for classic DrawNative ops.
+bool nw_draw_op(CGContextRef ctx, const DxDrawOp& op, NwDrawState& st, std::vector<NwDrawState>& stack, CGFloat deviceScale) {
+    const std::string& k = op.op;
+    if (k == "path") {
+        CGPathRef p = nw_create_path(op.text);
+        nw_paint_path(ctx, p, op.color1, false, st.shadow);
+        if (!op.border_color.empty() && op.value > 0) {
+            CGContextSetLineWidth(ctx, op.value);
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+            CGContextSetLineJoin(ctx, kCGLineJoinRound);
+            nw_paint_path(ctx, p, op.border_color, true, st.shadow);
+        }
+        CGPathRelease(p);
+    } else if (k == "arc") {
+        if (op.radius <= 0 || op.value <= 0 || op.w == op.h) return true;
+        CGMutablePathRef p = CGPathCreateMutable();
+        const double sweep = std::clamp(op.h - op.w, -360.0, 360.0);
+        CGPathAddRelativeArc(p, nullptr, op.x, op.y, op.radius, op.w * M_PI / 180.0, sweep * M_PI / 180.0);
+        CGContextSetLineWidth(ctx, op.value);
+        CGContextSetLineCap(ctx, op.flag ? kCGLineCapRound : kCGLineCapButt);
+        nw_paint_path(ctx, p, op.color1, true, st.shadow);
+        CGPathRelease(p);
+    } else if (k == "font") {
+        st.family = op.text;
+        st.weight = op.extra.empty() ? "regular" : op.extra;
+        st.tracking = op.value;
+        st.align = op.subtext.empty() ? "left" : op.subtext;
+        st.italic = op.flag;
+    } else if (k == "push") {
+        if (stack.size() < 256) { CGContextSaveGState(ctx); stack.push_back(st); }
+    } else if (k == "pop") {
+        if (!stack.empty()) { CGContextRestoreGState(ctx); st = stack.back(); stack.pop_back(); }
+    } else if (k == "translate") {
+        CGContextTranslateCTM(ctx, op.x, op.y);
+    } else if (k == "scale") {
+        // A zero scale is not invertible and makes CoreGraphics drop everything after it.
+        auto safe = [](double v) { return std::abs(v) < 1e-4 ? 1e-4 : v; };
+        CGContextScaleCTM(ctx, safe(op.x), safe(op.y));
+    } else if (k == "rotate") {
+        CGContextTranslateCTM(ctx, op.x, op.y);
+        CGContextRotateCTM(ctx, op.value * M_PI / 180.0);
+        CGContextTranslateCTM(ctx, -op.x, -op.y);
+    } else if (k == "alpha") {
+        CGContextSetAlpha(ctx, op.value);
+    } else if (k == "blend") {
+        CGContextSetBlendMode(ctx, nw_blend_mode(op.text));
+    } else if (k == "shadow") {
+        st.shadow = !op.color1.empty();
+        if (st.shadow) {
+            // Shadows ignore the CTM: offsets are device pixels with y pointing up.
+            CGContextSetShadowWithColor(ctx, CGSizeMake(op.x * deviceScale, -op.y * deviceScale),
+                                        op.radius * deviceScale, nscolor_from_hex(op.color1, 1.0).CGColor);
+        } else {
+            CGContextSetShadowWithColor(ctx, CGSizeZero, 0, nullptr);
+        }
+    } else if (k == "clip") {
+        if (op.text.empty()) {
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(op.x, op.y, op.w, op.h)
+                                             xRadius:op.radius yRadius:op.radius] addClip];
+        } else {
+            CGPathRef p = nw_create_path(op.text);
+            if (!CGPathIsEmpty(p)) { CGContextAddPath(ctx, p); CGContextClip(ctx); }
+            CGPathRelease(p);
+        }
+    } else if (k != "hotzone") {
+        return false;
+    }
+    return true;
+}
+
+bool nw_needs_alpha(const NativWindowStyle& s) {
+    return s.transparent || !s.shape.empty() || !s.material.empty();
+}
+
+NSSize nw_base_size(const DirectXWindowSpec& spec) {
+    if (spec.style.is_custom()) return NSMakeSize(std::max(1.0, spec.width), std::max(1.0, spec.height));
+    return NSMakeSize(std::max(320.0, spec.width), std::max(240.0, spec.height));
+}
+
+// Window outline in base coordinates, or nullptr when the window is a plain rectangle.
+CGPathRef nw_create_shape(const DirectXWindowSpec& spec) CF_RETURNS_RETAINED;
+CGPathRef nw_create_shape(const DirectXWindowSpec& spec) {
+    const NSSize b = nw_base_size(spec);
+    const CGRect r = CGRectMake(0, 0, b.width, b.height);
+    const NativWindowStyle& s = spec.style;
+    if (s.shape == "rounded") {
+        const CGFloat rad = std::clamp<CGFloat>(s.shape_radius, 0.0, std::min(b.width, b.height) * 0.5);
+        return CGPathCreateWithRoundedRect(r, rad, rad, nullptr);
+    }
+    if (s.shape == "circle") return CGPathCreateWithEllipseInRect(r, nullptr);
+    if (s.shape == "path") {
+        CGPathRef p = nw_create_path(s.shape_path);
+        if (!CGPathIsEmpty(p)) return p;
+        CGPathRelease(p);
+    }
+    return nullptr;
+}
+
+// Draws one full frame into the current, flipped NSGraphicsContext.
+void nw_render(const DirectXWindowSpec& spec, NSSize size, NSPoint mouse, CGFloat pixelScale, NSString* toastText) {
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    const NSSize base = nw_base_size(spec);
+    const CGFloat baseW = base.width, baseH = base.height;
+    const CGFloat sx = size.width / baseW, sy = size.height / baseH;
+    const CGFloat deviceScale = pixelScale * std::min(sx, sy);
 
     CGContextSaveGState(ctx);
-    CGContextScaleCTM(ctx, sx, sy);
+    if (nw_needs_alpha(spec.style)) {
+        CGContextClearRect(ctx, CGRectMake(0, 0, size.width, size.height));
+        CGContextScaleCTM(ctx, sx, sy);
+        if (CGPathRef shape = nw_create_shape(spec)) {
+            CGContextAddPath(ctx, shape);
+            CGContextClip(ctx);
+            CGPathRelease(shape);
+        }
+        CGContextSetFillColorWithColor(ctx, nscolor_from_hex(spec.bg_color, 1.0).CGColor);
+        CGContextFillRect(ctx, CGRectMake(0, 0, baseW, baseH));
+    } else {
+        [nscolor_from_hex(spec.bg_color, 1.0) setFill];
+        NSRectFill(NSMakeRect(0, 0, size.width, size.height));
+        CGContextScaleCTM(ctx, sx, sy);
+    }
 
-    NSPoint logicalMouse = NSMakePoint(self.mousePos.x / std::max<CGFloat>(0.1, sx),
-                                       self.mousePos.y / std::max<CGFloat>(0.1, sy));
+    NSPoint logicalMouse = NSMakePoint(mouse.x / std::max<CGFloat>(0.1, sx), mouse.y / std::max<CGFloat>(0.1, sy));
 
-    auto makeFont = [](double sz, const std::string& weight) -> NSFont* {
-        CGFloat fsz = std::max(8.0, sz);
-        if (weight == "mono") return [NSFont monospacedSystemFontOfSize:fsz weight:NSFontWeightMedium];
-        if (weight == "bold") return [NSFont systemFontOfSize:fsz weight:NSFontWeightBold];
-        if (weight == "semibold") return [NSFont systemFontOfSize:fsz weight:NSFontWeightSemibold];
-        return [NSFont systemFontOfSize:fsz weight:NSFontWeightRegular];
+    // Script state (transforms, clip, blend...) must not leak into the toast.
+    CGContextSaveGState(ctx);
+    NwDrawState st;
+    std::vector<NwDrawState> stack;
+    auto makeFont = [&st](double sz, const std::string& weight) -> NSFont* {
+        const bool inherit = (!st.family.empty() || st.italic || st.weight != "regular") &&
+                             (weight == "regular" || weight.empty());
+        return nw_font(sz, inherit ? st.weight : weight, st.family, st.italic);
     };
 
-    for (const auto& op : _spec->draw_ops) {
+    for (const auto& op : spec.draw_ops) {
+        if (nw_draw_op(ctx, op, st, stack, deviceScale)) continue;
         if (op.op == "gradient") {
             CGFloat gw = op.w > 0 ? op.w : baseW;
             CGFloat gh = op.h > 0 ? op.h : baseH;
@@ -1456,8 +1666,7 @@ void play_pcm_tone_macos(double freq_hz, double duration_ms) {
             CGFloat a = (op.op == "glass") ? std::max(0.03, std::min(0.95, op.alpha)) : 1.0;
             NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(op.x, op.y, op.w, op.h)
                                                                  xRadius:op.radius yRadius:op.radius];
-            [nscolor_from_hex(op.color1, a) setFill];
-            [path fill];
+            nw_fill(path, op.color1, a, st.shadow);
             if (!op.border_color.empty()) {
                 [nscolor_from_hex(op.border_color, 1.0) setStroke];
                 [path setLineWidth:std::max(1.0, op.value)];
@@ -1466,8 +1675,7 @@ void play_pcm_tone_macos(double freq_hz, double duration_ms) {
         } else if (op.op == "circle") {
             NSBezierPath* oval = [NSBezierPath bezierPathWithOvalInRect:
                 NSMakeRect(op.x - op.radius, op.y - op.radius, op.radius * 2.0, op.radius * 2.0)];
-            [nscolor_from_hex(op.color1, 1.0) setFill];
-            [oval fill];
+            nw_fill(oval, op.color1, 1.0, st.shadow);
             if (!op.border_color.empty()) {
                 [nscolor_from_hex(op.border_color, 1.0) setStroke];
                 [oval setLineWidth:1.5];
@@ -1536,12 +1744,24 @@ void play_pcm_tone_macos(double freq_hz, double duration_ms) {
             }
         } else if (op.op == "text") {
             NSString* txt = [NSString stringWithUTF8String:unescape_display_text(op.text).c_str()] ?: @"";
-            NSDictionary* attrs = @{
+            NSMutableDictionary* attrs = [@{
                 NSFontAttributeName: makeFont(op.value > 0 ? op.value : 15.0, op.extra),
-                NSForegroundColorAttributeName: nscolor_from_hex(op.color1, 1.0)
-            };
+                NSForegroundColorAttributeName: nscolor_from_hex(nw_parse_paint(op.color1).stops[0].first, 1.0)
+            } mutableCopy];
+            if (st.tracking != 0.0) attrs[NSKernAttributeName] = @(st.tracking);
+            if (st.align != "left") {
+                NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+                ps.alignment = st.align == "center" ? NSTextAlignmentCenter : NSTextAlignmentRight;
+                attrs[NSParagraphStyleAttributeName] = ps;
+            }
             if (op.w > 0) {
                 [txt drawInRect:NSMakeRect(op.x, op.y, op.w, baseH - op.y) withAttributes:attrs];
+            } else if (st.align != "left") {
+                // Without a box, x is the anchor. Kerning also trails the last glyph, so it is taken out.
+                NSSize tsz = [txt sizeWithAttributes:attrs];
+                CGFloat tw = tsz.width - st.tracking;
+                CGFloat ax = op.x - (st.align == "center" ? tw * 0.5 : tw);
+                [txt drawInRect:NSMakeRect(ax, op.y, std::ceil(tsz.width) + 1.0, std::ceil(tsz.height) + 1.0) withAttributes:attrs];
             } else {
                 [txt drawAtPoint:NSMakePoint(op.x, op.y) withAttributes:attrs];
             }
@@ -1631,25 +1851,445 @@ void play_pcm_tone_macos(double freq_hz, double duration_ms) {
         }
     }
 
+    while (!stack.empty()) { CGContextRestoreGState(ctx); stack.pop_back(); }
+    st = NwDrawState();
+    CGContextRestoreGState(ctx);
+
     // Floating Toast if an interactive DrawNative button/chip was clicked
-    if (self.toastText) {
+    if (toastText) {
         NSDictionary* ta = @{NSFontAttributeName: makeFont(12, "semibold"), NSForegroundColorAttributeName: [NSColor whiteColor]};
-        NSSize tsz = [self.toastText sizeWithAttributes:ta];
+        NSSize tsz = [toastText sizeWithAttributes:ta];
         CGFloat tw = tsz.width + 28.0;
         NSRect tr = NSMakeRect(baseW - tw - 18.0, baseH - 48.0, tw, 32.0);
         NSBezierPath* tp = [NSBezierPath bezierPathWithRoundedRect:tr xRadius:10 yRadius:10];
         [[NSColor colorWithCalibratedRed:0.05 green:0.08 blue:0.15 alpha:0.92] setFill];
         [tp fill];
-        [nscolor_from_hex(_spec->accent_color, 1.0) setStroke];
+        [nscolor_from_hex(spec.accent_color, 1.0) setStroke];
         [tp setLineWidth:1.0];
         [tp stroke];
-        [self.toastText drawAtPoint:NSMakePoint(tr.origin.x + 14.0, tr.origin.y + (tr.size.height - tsz.height) * 0.5) withAttributes:ta];
+        [toastText drawAtPoint:NSMakePoint(tr.origin.x + 14.0, tr.origin.y + (tr.size.height - tsz.height) * 0.5) withAttributes:ta];
     }
 
     CGContextRestoreGState(ctx);
 }
 
+std::string nw_key_name(NSEvent* event) {
+    switch ([event keyCode]) {
+        case 123: return "left";
+        case 124: return "right";
+        case 125: return "down";
+        case 126: return "up";
+        case 49:  return "space";
+        case 36: case 76: return "enter";
+        case 48:  return "tab";
+        case 51:  return "backspace";
+        case 53:  return "escape";
+        default: break;
+    }
+    NSString* ch = [[event charactersIgnoringModifiers] lowercaseString];
+    return ch.length > 0 ? std::string([ch UTF8String] ?: "") : "";
+}
+
+} // namespace
+} // namespace mac_native
+} // namespace looping
+
+// Borderless windows refuse keyboard focus by default, and there is no app menu to provide Cmd+W / Cmd+Q.
+@interface LoopingNativWindow : NSWindow
 @end
+
+@implementation LoopingNativWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+- (BOOL)performKeyEquivalent:(NSEvent*)event {
+    const NSEventModifierFlags mods = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSString* ch = [[event charactersIgnoringModifiers] lowercaseString];
+    if ((mods & NSEventModifierFlagCommand) && ([ch isEqualToString:@"w"] || [ch isEqualToString:@"q"])) {
+        [self close];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+// ── DrawNative / NativWindow view: static scenes, or a live script when `host` is set ──
+@interface LoopingDrawNativeView : NSView
+@property (nonatomic, assign) looping::DirectXWindowSpec* spec;
+@property (nonatomic, assign) looping::NwLiveHost* host;
+@property (nonatomic, assign) NSPoint mousePos;
+@property (nonatomic, strong) NSString* toastText;
+@property (nonatomic, strong) NSTimer* toastTimer;
+- (void)pump;
+- (void)refresh;
+@end
+
+@implementation LoopingDrawNativeView
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return _host != nullptr; }
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea* a in self.trackingAreas) [self removeTrackingArea:a];
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                                 NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil]];
+}
+
+- (void)resetCursorRects {
+    if (!_spec) return;
+    const std::string& c = _spec->style.cursor;
+    NSCursor* cur = nil;
+    if (c == "hidden") {
+        NSImage* empty = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+        cur = [[NSCursor alloc] initWithImage:empty hotSpot:NSZeroPoint];
+    } else if (c == "crosshair") {
+        cur = [NSCursor crosshairCursor];
+    } else if (c == "hand") {
+        cur = [NSCursor pointingHandCursor];
+    } else if (c == "text") {
+        cur = [NSCursor IBeamCursor];
+    }
+    if (cur) [self addCursorRect:self.bounds cursor:cur];
+}
+
+// View point -> the coordinates the script draws in.
+- (NSPoint)logicalPoint:(NSEvent*)event {
+    NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
+    NSSize base = _spec->style.is_custom() ? looping::mac_native::nw_base_size(*_spec)
+                                           : NSMakeSize(std::max(1.0, _spec->width), std::max(1.0, _spec->height));
+    return NSMakePoint(pt.x * base.width / std::max<CGFloat>(1.0, self.bounds.size.width),
+                       pt.y * base.height / std::max<CGFloat>(1.0, self.bounds.size.height));
+}
+
+// Applies what a handler asked for. While a frame handler exists it alone refreshes the picture.
+- (void)pump {
+    if (!_host || !_host->state) return;
+    looping::NwLiveState& st = *_host->state;
+    for (const auto& t : st.pending_tones) looping::mac_native::play_pcm_tone_macos(t.first, t.second);
+    st.pending_tones.clear();
+    if (st.close_requested) { [self.window close]; return; }
+    if (!_host->handles("frame")) [self refresh];
+}
+
+- (void)refresh {
+    const std::string cursor = _spec->style.cursor;
+    _host->sync(*_spec);
+    if (cursor != _spec->style.cursor) [self.window invalidateCursorRectsForView:self];
+    if (std::abs(self.window.alphaValue - _spec->style.opacity) > 0.001) self.window.alphaValue = _spec->style.opacity;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)pointer:(const char*)kind event:(NSEvent*)event dx:(double)dx dy:(double)dy {
+    if (!_host || !_spec) return;
+    NSPoint p = [self logicalPoint:event];
+    looping::nw_pointer_event(*_host, _spec->draw_ops, kind, p.x, p.y, dx, dy);
+    [self pump];
+}
+
+- (void)mouseMoved:(NSEvent*)event {
+    self.mousePos = [self convertPoint:[event locationInWindow] fromView:nil];
+    [self pointer:"move" event:event dx:event.deltaX dy:event.deltaY];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDragged:(NSEvent*)event { [self mouseMoved:event]; }
+- (void)mouseExited:(NSEvent*)event { [self pointer:"exit" event:event dx:0 dy:0]; }
+- (void)mouseUp:(NSEvent*)event { [self pointer:"release" event:event dx:0 dy:0]; }
+- (void)scrollWheel:(NSEvent*)event {
+    [self pointer:"scroll" event:event dx:event.scrollingDeltaX dy:event.scrollingDeltaY];
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    if (!_spec) return;
+    NSPoint pt = [self logicalPoint:event];
+    const looping::DxDrawOp* hit = looping::nw_hit_test(_spec->draw_ops, pt.x, pt.y);
+    if (!hit) {
+        for (const auto& r : _spec->style.drag_regions) {
+            if (r.w <= 0 || r.contains(pt.x, pt.y)) {
+                [self.window performWindowDragWithEvent:event];
+                return;
+            }
+        }
+    }
+    if (_host) {
+        [self pointer:"press" event:event dx:0 dy:0];
+        return;
+    }
+    if (!hit || hit->op == "hotzone") return;
+    looping::mac_native::play_pcm_tone_macos(660.0, 55.0);
+    std::string act = hit->action.empty() ? hit->text : hit->action;
+    self.toastText = [NSString stringWithFormat:@"[DrawNative] %@",
+                      [NSString stringWithUTF8String:act.c_str()] ?: @"Action"];
+    [self.toastTimer invalidate];
+    __weak LoopingDrawNativeView* weakSelf = self;
+    self.toastTimer = [NSTimer scheduledTimerWithTimeInterval:3.2 repeats:NO block:^(NSTimer* _Nonnull t) {
+        (void)t;
+        weakSelf.toastText = nil;
+        [weakSelf setNeedsDisplay:YES];
+    }];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)sendKey:(NSEvent*)event down:(BOOL)down {
+    if (!_host || !_host->state) return;
+    looping::NwEvent e;
+    e.name = down ? "key" : "keyup";
+    e.id = looping::mac_native::nw_key_name(event);
+    if (e.id.empty()) return;
+    if (down) _host->state->keys.insert(e.id);
+    else _host->state->keys.erase(e.id);
+    _host->dispatch(e);
+    [self pump];
+}
+
+- (void)keyDown:(NSEvent*)event {
+    [self sendKey:event down:YES];
+    if ([event keyCode] == 53 && _spec && _spec->style.escape_closes) [self.window close];
+}
+
+- (void)keyUp:(NSEvent*)event { [self sendKey:event down:NO]; }
+
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    if (!_spec) return;
+    looping::mac_native::nw_render(*_spec, self.bounds.size, self.mousePos,
+                                   self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1.0,
+                                   self.toastText);
+}
+
+@end
+
+@interface LoopingLiveWindowController : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSWindow* window;
+@property (nonatomic, strong) LoopingDrawNativeView* view;
+@property (nonatomic, strong) NSTimer* timer;
+@property (nonatomic, assign) looping::NwLiveHost* host;
+@property (nonatomic, assign) int maxFrames;
+@property (nonatomic, assign) int frames;
+@property (nonatomic, assign) NSTimeInterval lastTick;
+@property (nonatomic, assign) BOOL closed;
+@end
+
+@implementation LoopingLiveWindowController
+
+- (void)onTick:(NSTimer*)t {
+    (void)t;
+    if (_closed) return;
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    // A stalled app resumes with a short step instead of a jump. Bounded runs use a fixed step.
+    double dt = _maxFrames > 0 ? 1.0 / 60.0 : std::clamp(now - _lastTick, 0.0, 0.1);
+    _lastTick = now;
+    if (_host->handles("frame")) {
+        looping::NwEvent e;
+        e.name = "frame";
+        e.dx = dt;
+        _host->dispatch(e);
+        [_view refresh];
+    }
+    [_view pump];
+    if (!_closed && _maxFrames > 0 && ++_frames >= _maxFrames) [_window close];
+}
+
+- (void)windowDidResignKey:(NSNotification*)n {
+    (void)n;
+    if (_host && _host->state) _host->state->keys.clear(); // their keyUp goes to another app
+}
+
+- (void)windowWillClose:(NSNotification*)n {
+    (void)n;
+    if (_closed) return;
+    _closed = YES;
+    [_timer invalidate];
+    looping::NwEvent e;
+    e.name = "close";
+    _host->dispatch(e);
+    [NSApp stop:nil];
+    // -stop: only takes effect after the next event.
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                       timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0]
+             atStart:YES];
+}
+
+@end
+
+namespace looping {
+namespace mac_native {
+namespace {
+
+void nw_place_window(NSWindow* win, const std::string& place) {
+    [win center];
+    if (place.empty() || place == "center") return;
+    const NSRect vis = (win.screen ?: [NSScreen mainScreen]).visibleFrame;
+    const NSSize sz = win.frame.size;
+    const CGFloat m = 24.0;
+    CGFloat x = NSMinX(vis) + m, top = NSMaxY(vis) - m;
+    double px = 0, py = 0;
+    if (std::sscanf(place.c_str(), "%lf,%lf", &px, &py) == 2) {
+        x = NSMinX(vis) + px;
+        top = NSMaxY(vis) - py;
+    } else {
+        if (place.find("right") != std::string::npos) x = NSMaxX(vis) - m - sz.width;
+        if (place.find("bottom") != std::string::npos) top = NSMinY(vis) + m + sz.height;
+    }
+    [win setFrameTopLeftPoint:NSMakePoint(x, top)];
+}
+
+NSVisualEffectMaterial nw_material(const std::string& m) {
+    if (m == "popover") return NSVisualEffectMaterialPopover;
+    if (m == "sidebar") return NSVisualEffectMaterialSidebar;
+    if (m == "menu") return NSVisualEffectMaterialMenu;
+    if (m == "under") return NSVisualEffectMaterialUnderWindowBackground;
+    if (m == "fullscreen") return NSVisualEffectMaterialFullScreenUI;
+    return NSVisualEffectMaterialHUDWindow;
+}
+
+NSWindow* nw_make_window(DirectXWindowSpec& spec, LoopingDrawNativeView* __strong* outView) {
+    const NativWindowStyle& s = spec.style;
+    const bool custom = s.is_custom();
+    const NSRect frame = NSMakeRect(0, 0, std::max(custom ? 40.0 : 420.0, spec.width),
+                                    std::max(custom ? 40.0 : 300.0, spec.height));
+    NSWindowStyleMask mask = NSWindowStyleMaskMiniaturizable;
+    if (s.is_borderless()) mask |= NSWindowStyleMaskBorderless;
+    else mask |= NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
+    if (s.resizable) mask |= NSWindowStyleMaskResizable;
+    if (!s.is_borderless() && s.chrome == "minimal") mask |= NSWindowStyleMaskFullSizeContentView;
+
+    LoopingNativWindow* win = [[LoopingNativWindow alloc] initWithContentRect:frame styleMask:mask
+                                                                      backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    win.title = [NSString stringWithUTF8String:spec.title.c_str()] ?: @"Looping Native Window";
+    win.acceptsMouseMovedEvents = YES;
+    if (s.chrome == "minimal" && !s.is_borderless()) {
+        win.titlebarAppearsTransparent = YES;
+        win.titleVisibility = NSWindowTitleHidden;
+    }
+    if (nw_needs_alpha(s)) {
+        win.opaque = NO;
+        win.backgroundColor = [NSColor clearColor];
+    }
+    win.hasShadow = s.shadow;
+    win.alphaValue = s.opacity;
+    if (s.level == "floating") win.level = NSFloatingWindowLevel;
+    else if (s.level == "desktop") win.level = kCGDesktopIconWindowLevel;
+    if (s.appearance == "dark") win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    else if (s.appearance == "light") win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+
+    LoopingDrawNativeView* view = [[LoopingDrawNativeView alloc] initWithFrame:frame];
+    view.spec = &spec;
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    if (s.material.empty()) {
+        win.contentView = view;
+    } else {
+        NSVisualEffectView* fx = [[NSVisualEffectView alloc] initWithFrame:frame];
+        fx.material = nw_material(s.material);
+        fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        fx.state = NSVisualEffectStateActive;
+        if (CGPathRef shape = nw_create_shape(spec)) {
+            const NSSize base = nw_base_size(spec);
+            id boxed = CFBridgingRelease(shape);
+            fx.maskImage = [NSImage imageWithSize:frame.size flipped:YES drawingHandler:^BOOL(NSRect r) {
+                CGContextRef c = [[NSGraphicsContext currentContext] CGContext];
+                CGContextScaleCTM(c, r.size.width / base.width, r.size.height / base.height);
+                CGContextAddPath(c, (__bridge CGPathRef)boxed);
+                CGContextSetFillColorWithColor(c, [NSColor blackColor].CGColor);
+                CGContextFillPath(c);
+                return YES;
+            }];
+        }
+        win.contentView = fx;
+        [fx addSubview:view];
+    }
+    nw_place_window(win, s.place);
+    [win makeFirstResponder:view];
+    *outView = view;
+    return win;
+}
+
+} // namespace
+
+int run_mac_live_window(const DirectXWindowSpec& initial, NwLiveHost& host, int max_frames) {
+    if (!host.state || !host.dispatch || !host.handles || !host.sync) return 1;
+    DirectXWindowSpec spec = initial;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        LoopingDrawNativeView* view = nil;
+        NSWindow* win = nw_make_window(spec, &view);
+        view.host = &host;
+        LoopingLiveWindowController* ctrl = [[LoopingLiveWindowController alloc] init];
+        ctrl.window = win;
+        ctrl.view = view;
+        ctrl.host = &host;
+        ctrl.maxFrames = max_frames;
+        ctrl.lastTick = [NSProcessInfo processInfo].systemUptime;
+        win.delegate = ctrl;
+
+        // First frame before the window shows, so it never opens empty.
+        if (host.handles("frame")) {
+            NwEvent e;
+            e.name = "frame";
+            host.dispatch(e);
+        }
+        [view refresh];
+        for (const auto& tn : spec.tones) play_pcm_tone_macos(tn.freq_hz, tn.duration_ms);
+        [win makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        ctrl.timer = [NSTimer timerWithTimeInterval:1.0 / std::clamp(spec.style.fps, 1.0, 120.0)
+                                             target:ctrl selector:@selector(onTick:) userInfo:nil repeats:YES];
+        [[NSRunLoop currentRunLoop] addTimer:ctrl.timer forMode:NSRunLoopCommonModes];
+        [NSApp run];
+        view.host = nullptr;
+        view.spec = nullptr;
+        win.delegate = nil;
+        [win orderOut:nil];
+    }
+    return 0;
+}
+
+bool snapshot_mac_window(const DirectXWindowSpec& spec, const std::string& png_path, double scale,
+                         std::vector<uint8_t>* out_rgba) {
+    @autoreleasepool {
+        scale = std::clamp(scale, 0.25, 4.0);
+        const NSSize base = nw_base_size(spec);
+        const size_t pw = static_cast<size_t>(std::lround(base.width * scale));
+        const size_t ph = static_cast<size_t>(std::lround(base.height * scale));
+        if (pw == 0 || ph == 0 || pw > 16384 || ph > 16384) return false;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(nullptr, pw, ph, 8, 0, cs,
+                                                 static_cast<uint32_t>(kCGImageAlphaPremultipliedLast));
+        CGColorSpaceRelease(cs);
+        if (!ctx) return false;
+        CGContextTranslateCTM(ctx, 0, static_cast<CGFloat>(ph));
+        CGContextScaleCTM(ctx, scale, -scale);
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES]];
+        nw_render(spec, base, NSMakePoint(-1, -1), scale, nil);
+        [NSGraphicsContext restoreGraphicsState];
+        if (out_rgba) {
+            const uint8_t* src = static_cast<const uint8_t*>(CGBitmapContextGetData(ctx));
+            const size_t stride = CGBitmapContextGetBytesPerRow(ctx);
+            out_rgba->resize(pw * ph * 4);
+            for (size_t y = 0; y < ph; ++y) std::memcpy(out_rgba->data() + y * pw * 4, src + y * stride, pw * 4);
+        }
+        if (png_path.empty()) {
+            CGContextRelease(ctx);
+            return out_rgba != nullptr;
+        }
+        CGImageRef img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!img) return false;
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+        CGImageRelease(img);
+        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        NSString* out = [NSString stringWithUTF8String:png_path.c_str()];
+        return out && [png writeToFile:out atomically:YES];
+    }
+}
+
+} // namespace mac_native
+} // namespace looping
 
 namespace looping {
 namespace mac_native {
@@ -1681,8 +2321,24 @@ int run_mac_native_window(const DirectXWindowSpec& spec, int max_frames, bool sh
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        CGFloat winW = std::max(has_drawnative ? 420.0 : 720.0, spec.width);
-        CGFloat winH = std::max(has_drawnative ? 300.0 : 480.0, spec.height);
+        // ── MODE A: DrawNative / NativWindow freeform UI (zero template chrome) ──
+        if (has_drawnative) {
+            LoopingDrawNativeView* dnView = nil;
+            NSWindow* dnWin = nw_make_window(sim.spec, &dnView);
+            static LoopingMacWindowController* s_dn_ctrl = nil;
+            s_dn_ctrl = [[LoopingMacWindowController alloc] init];
+            s_dn_ctrl.window = dnWin;
+            s_dn_ctrl.sim = &sim;
+            [dnWin setDelegate:s_dn_ctrl];
+            for (const auto& tn : spec.tones) play_pcm_tone_macos(tn.freq_hz, tn.duration_ms);
+            [dnWin makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+            [NSApp run];
+            return 0;
+        }
+
+        CGFloat winW = std::max(720.0, spec.width);
+        CGFloat winH = std::max(480.0, spec.height);
         NSRect frame = NSMakeRect(0, 0, winW, winH);
         NSWindowStyleMask style = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskClosable |
@@ -1708,23 +2364,6 @@ int run_mac_native_window(const DirectXWindowSpec& spec, int max_frames, bool sh
         ctrl.sliderViews = [NSMutableArray array];
         ctrl.toggleViews = [NSMutableArray array];
         [win setDelegate:ctrl];
-
-        // ── MODE A: DrawNative 100% Freeform Custom Native UI (Zero Template Chrome) ──
-        if (has_drawnative) {
-            LoopingDrawNativeView* dnView = [[LoopingDrawNativeView alloc] initWithFrame:frame];
-            dnView.spec = &sim.spec;
-            dnView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            [win setContentView:dnView];
-            [win makeFirstResponder:dnView];
-            for (const auto& tn : spec.tones) play_pcm_tone_macos(tn.freq_hz, tn.duration_ms);
-            [win makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
-            static LoopingMacWindowController* s_dn_ctrl = nil;
-            s_dn_ctrl = ctrl;
-            (void)s_dn_ctrl;
-            [NSApp run];
-            return 0;
-        }
 
         NSView* root = [win contentView];
         [root setWantsLayer:YES];
@@ -2148,6 +2787,227 @@ int run_mac_native_window(const DirectXWindowSpec& spec, int max_frames, bool sh
         (void)s_active_ctrl;
         [NSApp run];
     }
+    return 0;
+}
+
+} // namespace mac_native
+} // namespace looping
+
+// =============================================================================
+// NativBuffer macOS Cocoa BGRA32 Scanout Presenter
+// Presentador nativo Cocoa BGRA32 para NativBuffer en macOS
+// =============================================================================
+@interface NativBufferCocoaView : NSView
+@property (nonatomic, assign) looping::nativbuffer::NativFramebuffer* fb;
+@property (nonatomic, assign) const looping::DirectXWindowSpec* spec;
+@property (nonatomic, assign) looping::nativbuffer::NativRuntimeState* state;
+@property (nonatomic, assign) const looping::nativbuffer::BundledLoopUI* loopui;
+@end
+
+@implementation NativBufferCocoaView
+
+- (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea* area in self.trackingAreas) {
+        [self removeTrackingArea:area];
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+    NSTrackingArea* track = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:track];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    if (!_fb || !_spec || !_state) return;
+    int bw = std::max(320, static_cast<int>(self.bounds.size.width));
+    int bh = std::max(240, static_cast<int>(self.bounds.size.height));
+    if (_fb->width != bw || _fb->height != bh) _fb->resize(bw, bh);
+    looping::nativbuffer::render_spec_frame(*_fb, *_spec, *_state, _loopui);
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    CGDataProviderRef provider = CGDataProviderCreateWithData(
+        nullptr,
+        _fb->pixels.data(),
+        _fb->pixels.size() * sizeof(uint32_t),
+        nullptr
+    );
+    CGImageRef img = CGImageCreate(
+        static_cast<size_t>(_fb->width),
+        static_cast<size_t>(_fb->height),
+        8, 32,
+        static_cast<size_t>(_fb->width) * 4,
+        cs,
+        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+        provider,
+        nullptr,
+        false,
+        kCGRenderingIntentDefault
+    );
+    if (img) {
+        CGContextDrawImage(ctx, self.bounds, img);
+        CGImageRelease(img);
+    }
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(cs);
+}
+
+- (NSPoint)toTopLeft:(NSEvent*)event {
+    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+    return NSMakePoint(p.x, self.bounds.size.height - p.y);
+}
+
+- (void)mouseMoved:(NSEvent*)event {
+    if (!_state) return;
+    NSPoint p = [self toTopLeft:event];
+    _state->mouse_x = static_cast<int>(p.x);
+    _state->mouse_y = static_cast<int>(p.y);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    if (!_fb || !_state) return;
+    [[self window] makeFirstResponder:self];
+    NSPoint p = [self toTopLeft:event];
+    _state->mouse_x = static_cast<int>(p.x);
+    _state->mouse_y = static_cast<int>(p.y);
+    looping::nativbuffer::handle_click(*_fb, *_state, _spec);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setKey:(NSEvent*)event down:(BOOL)down {
+    if (!_state) return;
+    unsigned short kc = [event keyCode];
+    NSString* ch = [[event charactersIgnoringModifiers] lowercaseString];
+    if (kc == 53 || ([ch isEqualToString:@"q"] && down)) {
+        if (down) _state->quit_requested = true;
+    } else if (kc == 123 || [ch isEqualToString:@"a"]) {
+        _state->key_left = down;
+    } else if (kc == 124 || [ch isEqualToString:@"d"]) {
+        _state->key_right = down;
+    } else if (kc == 126 || [ch isEqualToString:@"w"]) {
+        _state->key_up = down;
+    } else if (kc == 125 || [ch isEqualToString:@"s"]) {
+        _state->key_down = down;
+    } else if (kc == 49) {
+        _state->key_jump = down;
+    } else if (kc == 36 || [ch isEqualToString:@"z"] || [ch isEqualToString:@"j"] || [ch isEqualToString:@"f"]) {
+        _state->key_action = down;
+    } else if ([ch isEqualToString:@"r"]) {
+        if (down) _state->restart_requested = true;
+    }
+}
+
+- (void)keyDown:(NSEvent*)event { [self setKey:event down:YES]; }
+- (void)keyUp:(NSEvent*)event   { [self setKey:event down:NO]; }
+
+@end
+
+@interface NativBufferCocoaController : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSWindow* window;
+@property (nonatomic, strong) NativBufferCocoaView* canvas;
+@property (nonatomic, strong) NSTimer* timer;
+@property (nonatomic, assign) const looping::DirectXWindowSpec* spec;
+@property (nonatomic, assign) looping::nativbuffer::NativRuntimeState* state;
+@property (nonatomic, assign) int maxFrames;
+@property (nonatomic, assign) int renderedFrames;
+@end
+
+@implementation NativBufferCocoaController
+
+- (void)onTick:(NSTimer*)t {
+    (void)t;
+    if (!_spec || !_state) return;
+    looping::nativbuffer::step_runtime_state(*_spec, *_state, 1.0 / 60.0);
+    self.renderedFrames += 1;
+    if (_state->quit_requested || (self.maxFrames > 0 && self.renderedFrames >= self.maxFrames)) {
+        [self.timer invalidate];
+        [NSApp stop:nil];
+        [self.window close];
+        return;
+    }
+    [self.canvas setNeedsDisplay:YES];
+}
+
+- (void)windowWillClose:(NSNotification*)notification {
+    (void)notification;
+    if (_state) _state->quit_requested = true;
+    [self.timer invalidate];
+    [NSApp stop:nil];
+}
+
+@end
+
+namespace looping {
+namespace mac_native {
+
+int run_mac_nativbuffer_window(const DirectXWindowSpec& spec,
+                               const void* bundled_ui_ptr,
+                               const void* virtual_files_ptr,
+                               int max_frames,
+                               uint64_t* out_digest) {
+    const auto* lui = static_cast<const looping::nativbuffer::BundledLoopUI*>(bundled_ui_ptr);
+    const auto* vfiles = static_cast<const std::map<std::string, std::string>*>(virtual_files_ptr);
+
+    looping::nativbuffer::NativFramebuffer fb;
+    if (vfiles) fb.virtual_files = *vfiles;
+    int init_w = std::max(640, static_cast<int>(spec.width));
+    int init_h = std::max(360, static_cast<int>(spec.height));
+    fb.resize(init_w, init_h);
+
+    looping::nativbuffer::NativRuntimeState st;
+    st.draw_software_cursor = false;
+
+    @autoreleasepool {
+        NSApplication* app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+        NSRect frame = NSMakeRect(0, 0, init_w, init_h);
+        NSWindowStyleMask style = NSWindowStyleMaskTitled |
+                                  NSWindowStyleMaskClosable |
+                                  NSWindowStyleMaskMiniaturizable |
+                                  NSWindowStyleMaskResizable;
+        NSWindow* win = [[NSWindow alloc] initWithContentRect:frame
+                                                    styleMask:style
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        std::string title = (spec.title.empty() ? "Looping App" : spec.title) + " — NativBuffer";
+        [win setTitle:[NSString stringWithUTF8String:title.c_str()] ?: @"NativBuffer"];
+        [win setMinSize:NSMakeSize(480, 320)];
+        [win setAcceptsMouseMovedEvents:YES];
+        [win center];
+
+        NativBufferCocoaView* canvas = [[NativBufferCocoaView alloc] initWithFrame:frame];
+        canvas.fb = &fb;
+        canvas.spec = &spec;
+        canvas.state = &st;
+        canvas.loopui = lui;
+        canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [win setContentView:canvas];
+        [win makeFirstResponder:canvas];
+
+        NativBufferCocoaController* ctrl = [[NativBufferCocoaController alloc] init];
+        ctrl.window = win;
+        ctrl.canvas = canvas;
+        ctrl.spec = &spec;
+        ctrl.state = &st;
+        ctrl.maxFrames = max_frames;
+        ctrl.renderedFrames = 0;
+        [win setDelegate:ctrl];
+
+        ctrl.timer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                      target:ctrl
+                                                    selector:@selector(onTick:)
+                                                    userInfo:nil
+                                                     repeats:YES];
+        [win makeKeyAndOrderFront:nil];
+        [app activateIgnoringOtherApps:YES];
+        [app run];
+    }
+
+    if (out_digest) *out_digest = fb.fnv1a64();
     return 0;
 }
 

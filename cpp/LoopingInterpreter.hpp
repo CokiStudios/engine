@@ -7,7 +7,12 @@
 #include "LoopingCSharpBridge.hpp"
 #include "LoopizeCore.hpp"
 #include "LoopingCompiler.hpp"
+#include "LoopingCSIDAuth.hpp"
 #include "LoopingStage.hpp"
+#if !defined(__EMSCRIPTEN__)
+#include "LoopingPackageBundle.hpp"
+#include "NativBuffer.hpp"
+#endif
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -206,6 +211,10 @@ public:
     std::string last_exported_native_script = "";
     bool has_active_window = false;
     pid_t window_process_pid = 0;
+    std::unordered_map<std::string, std::string> nw_handlers; // event -> script function
+    NwLiveState nw_state;
+    size_t nw_static_ops = 0;
+    bool nw_in_dispatch = false;
     loop_math::Scene3D current_scene3d;
     LoopingStageRuntime stage;
 
@@ -223,6 +232,9 @@ public:
         loopize_runtime.reset();
         current_scene3d.clear();
         stage.reset();
+        nw_handlers.clear();
+        nw_state = NwLiveState();
+        nw_static_ops = 0;
         has_returned = false;
         has_broken = false;
         has_continued = false;
@@ -331,6 +343,59 @@ public:
     bool has_thrown = false;
     std::string thrown_error = "";
     Value last_return_value;
+    std::string current_source_dir = ".";
+    std::unordered_map<std::string, std::string> module_aliases;
+#if !defined(__EMSCRIPTEN__)
+    nativbuffer::BundledLoopUI bundled_loopui;
+    std::map<std::string, std::string> virtual_lpb_files;
+
+    void sync_bundled_loopui_widgets_to_window() {
+        current_window.background = bundled_loopui.bg_base;
+        if (bundled_loopui.window_width >= 320) current_window.width = bundled_loopui.window_width;
+        if (bundled_loopui.window_height >= 240) current_window.height = bundled_loopui.window_height;
+        for (const auto& op : bundled_loopui.declarative_ops) current_window.add_draw_op(op);
+        for (const auto& c : bundled_loopui.declarative_cards) {
+            current_window.add_card(c.title, c.text, c.x, c.y, c.width, c.height);
+        }
+        for (const auto& b : bundled_loopui.declarative_buttons) {
+            current_window.add_button(b.text, b.action, b.x, b.y, b.width, b.height);
+        }
+        if (!bundled_loopui.declarative_ops.empty()) current_window.custom_ui_mode = true;
+        bundled_loopui.declarative_ops.clear();
+        bundled_loopui.declarative_cards.clear();
+        bundled_loopui.declarative_buttons.clear();
+        has_active_window = true;
+    }
+
+    bool apply_loopui_text_to_vm(const std::string& text) {
+        bundled_loopui = nativbuffer::BundledLoopUI::parse_text(text);
+        if (!bundled_loopui.loaded) return false;
+        sync_bundled_loopui_widgets_to_window();
+        return true;
+    }
+
+    bool load_and_bundle_loopui_path(const std::string& raw_path) {
+        for (const auto& [vpath, vbytes] : virtual_lpb_files) {
+            if (vpath == raw_path || (vpath.size() > raw_path.size() &&
+                vpath.substr(vpath.size() - raw_path.size()) == raw_path)) {
+                return apply_loopui_text_to_vm(vbytes);
+            }
+        }
+        std::vector<std::string> cands = {raw_path};
+        if (!current_source_dir.empty() && current_source_dir != ".") {
+            cands.insert(cands.begin(), current_source_dir + "/" + raw_path);
+        }
+        for (const auto& c : cands) {
+            std::ifstream f(c);
+            if (f.is_open()) {
+                std::ostringstream ss;
+                ss << f.rdbuf();
+                return apply_loopui_text_to_vm(ss.str());
+            }
+        }
+        return false;
+    }
+#endif
 
     struct ZBashResult {
         int exit_code = 0;
@@ -1119,9 +1184,30 @@ public:
         // 8. Function Calls & Builtins
         if (auto call = std::dynamic_pointer_cast<CallExpr>(expr)) {
             std::string name = call->callee;
-            // Normalize :: to .
+            // Normalize :: to . and resolve module aliases (e.g. import NativBuffer as fb)
             auto col_p = name.find("::");
             if (col_p != std::string::npos) name.replace(col_p, 2, ".");
+            {
+                auto alias_dot = name.find('.');
+                if (alias_dot != std::string::npos) {
+                    std::string prefix = name.substr(0, alias_dot);
+                    auto ait = module_aliases.find(prefix);
+                    if (ait != module_aliases.end()) {
+                        const std::string& target = ait->second;
+                        if (target == "NativBuffer" || target == "nativbuffer" || target == "loop.nativbuffer" || target == "nb") {
+                            name = "NativBuffer" + name.substr(alias_dot);
+                        } else if (target == "DrawNative" || target == "drawnative" || target == "loop.drawnative") {
+                            name = "DrawNative" + name.substr(alias_dot);
+                        } else if (target == "NativWindow" || target == "nativwindow" || target == "loop.nativwindow") {
+                            name = "NativWindow" + name.substr(alias_dot);
+                        } else if (target == "loopui" || target == "loop.ui") {
+                            name = "loopui" + name.substr(alias_dot);
+                        } else if (target == "lpb") {
+                            name = "lpb" + name.substr(alias_dot);
+                        }
+                    }
+                }
+            }
 
             std::vector<Value> evaluated_args;
             std::vector<std::string> raw_arg_names;
@@ -1156,6 +1242,10 @@ public:
                     obj_var != "camera3d" && obj_var != "light3d" &&
                     obj_var != "DrawNative" && obj_var != "drawnative" &&
                     obj_var != "draw_native" && obj_var != "dn" &&
+                    obj_var != "NativWindow" && obj_var != "nativwindow" && obj_var != "nw" &&
+                    obj_var != "NativBuffer" && obj_var != "nativbuffer" &&
+                    obj_var != "nb" &&
+                    obj_var != "loopui" && obj_var != "lpb" &&
                     obj_var != "str" && obj_var != "base64" && obj_var != "env" && obj_var != "button") {
                     if (method_name == "push" || method_name == "append") {
                         if (!evaluated_args.empty()) vit->second.push(evaluated_args[0]);
@@ -1947,13 +2037,20 @@ public:
                 return Value("");
             }
 
-            // ── DrawNative Custom UI Library (DrawNative.* / drawnative.* / dn.*) ──
+            // ── DrawNative & NativBuffer BGRA32 Framebuffer Library ──
             {
                 std::string dn_fn;
+                bool is_nb_call = false;
                 if (name.rfind("DrawNative.", 0) == 0) dn_fn = name.substr(11);
                 else if (name.rfind("drawnative.", 0) == 0) dn_fn = name.substr(11);
                 else if (name.rfind("draw_native.", 0) == 0) dn_fn = name.substr(12);
                 else if (name.rfind("dn.", 0) == 0) dn_fn = name.substr(3);
+                else if (name.rfind("NativWindow.", 0) == 0) dn_fn = name.substr(12);
+                else if (name.rfind("nativwindow.", 0) == 0) dn_fn = name.substr(12);
+                else if (name.rfind("nw.", 0) == 0) dn_fn = name.substr(3);
+                else if (name.rfind("NativBuffer.", 0) == 0) { dn_fn = name.substr(12); is_nb_call = true; }
+                else if (name.rfind("nativbuffer.", 0) == 0) { dn_fn = name.substr(12); is_nb_call = true; }
+                else if (name.rfind("nb.", 0) == 0)          { dn_fn = name.substr(3);  is_nb_call = true; }
 
                 if (!dn_fn.empty()) {
                     auto arg_s = [&](size_t idx, const std::string& def = "") -> std::string {
@@ -1966,11 +2063,21 @@ public:
                         return idx < evaluated_args.size() ? evaluated_args[idx].is_truthy() : def;
                     };
 
+                    // ── NativWindow: window identity, type, vector drawing and live events ──
+                    {
+                        Value nw_result;
+                        if (eval_nativ_window(dn_fn, evaluated_args, raw_arg_names, nw_result)) return nw_result;
+                    }
+
                     if (dn_fn == "window" || dn_fn == "canvas") {
                         std::string title = (dn_fn == "window") ? arg_s(0, "DrawNative Window") : current_window.title;
                         double w = (dn_fn == "window") ? arg_d(1, 960) : arg_d(0, 960);
                         double h = (dn_fn == "window") ? arg_d(2, 620) : arg_d(1, 620);
                         std::string bg = (dn_fn == "window") ? arg_s(3, "#090d16") : arg_s(2, "#090d16");
+                        if (bg == "transparent" || bg == "clear" || bg == "none") {
+                            bg = "#00000000";
+                            current_window.style.transparent = true;
+                        }
                         current_window.title = title;
                         current_window.app_name = DynamicWindow::sanitize_id(title);
                         current_window.width = w;
@@ -1982,6 +2089,7 @@ public:
                     }
                     if (dn_fn == "clear") {
                         current_window.draw_ops.clear();
+                        if (nw_in_dispatch) nw_static_ops = 0;
                         current_window.background = arg_s(0, "#090d16");
                         current_window.custom_ui_mode = true;
                         has_active_window = true;
@@ -1989,6 +2097,7 @@ public:
                     }
                     if (dn_fn == "reset") {
                         current_window.draw_ops.clear();
+                        if (nw_in_dispatch) nw_static_ops = 0;
                         current_window.custom_ui_mode = true;
                         return Value(true);
                     }
@@ -2193,20 +2302,172 @@ public:
                         has_active_window = true;
                         return Value(true);
                     }
+                    if (dn_fn == "pixel" || dn_fn == "put_pixel") {
+                        DxDrawOp op;
+                        op.op = "pixel";
+                        op.x = arg_d(0, 0.0);
+                        op.y = arg_d(1, 0.0);
+                        op.color1 = arg_s(2, "#00f5d4");
+                        op.alpha = arg_d(3, 1.0);
+                        current_window.add_draw_op(op);
+                        current_window.custom_ui_mode = true;
+                        has_active_window = true;
+                        return Value(true);
+                    }
+                    if (dn_fn == "blit_bmp" || dn_fn == "image" || dn_fn == "cover") {
+                        DxDrawOp op;
+                        op.op = "bmp";
+                        op.x = arg_d(0, 24.0);
+                        op.y = arg_d(1, 24.0);
+                        op.w = arg_d(2, 240.0);
+                        op.h = arg_d(3, 135.0);
+                        op.text = arg_s(4, "cover.bmp");
+                        op.radius = arg_d(5, 14.0);
+                        current_window.add_draw_op(op);
+                        current_window.custom_ui_mode = true;
+                        has_active_window = true;
+                        return Value(true);
+                    }
                     if (dn_fn == "count") {
                         return Value(static_cast<double>(current_window.draw_ops.size()));
                     }
-                    if (dn_fn == "info" || dn_fn == "version") {
+                    if (dn_fn == "info" || dn_fn == "version" || dn_fn == "framebuffer_info") {
                         std::unordered_map<std::string, Value> info;
-                        info["library"] = Value("DrawNative");
+                        info["library"] = Value(is_nb_call ? "NativBuffer" : "DrawNative");
+                        info["framebuffer"] = Value("NativBuffer BGRA32");
                         info["version"] = Value("1.0.0");
                         info["ops"] = Value(static_cast<double>(current_window.draw_ops.size()));
                         info["custom_ui_mode"] = Value(current_window.custom_ui_mode);
-                        info["backends"] = Value("macOS Cocoa/CoreGraphics+ASM, Linux Framebuffer/Gamescope, Windows DX11");
+                        info["backends"] = Value("NativBuffer DRM/KMS + /dev/fb0 + evdev, macOS Cocoa BGRA32, Offscreen BMP");
                         return Value(info);
                     }
+#if !defined(__EMSCRIPTEN__)
+                    if (dn_fn == "load_loopui" || dn_fn == "bundle_loopui") {
+                        std::string src = arg_s(0, "");
+                        bool ok = (src.find('=') != std::string::npos) ? apply_loopui_text_to_vm(src)
+                                                                       : load_and_bundle_loopui_path(src);
+                        return Value(ok);
+                    }
+                    if (dn_fn == "render_bmp" || dn_fn == "save_bmp") {
+                        std::string out_p = arg_s(0, "build/nativbuffer_frame.bmp");
+                        int frames = static_cast<int>(arg_d(1, 5.0));
+                        sync_stage_to_window();
+                        uint64_t dig = 0;
+                        nativbuffer::NativBuffer::run(current_window.to_directx_spec(), &bundled_loopui, frames, false, out_p, &dig, &virtual_lpb_files);
+                        return Value(out_p);
+                    }
+                    if (dn_fn == "digest" || dn_fn == "smoke") {
+                        int frames = static_cast<int>(arg_d(0, 5.0));
+                        sync_stage_to_window();
+                        uint64_t dig = 0;
+                        nativbuffer::NativBuffer::run(current_window.to_directx_spec(), &bundled_loopui, frames, false, "", &dig, &virtual_lpb_files);
+                        std::ostringstream hs;
+                        hs << "0x" << std::hex << dig;
+                        return Value(hs.str());
+                    }
+#endif
                 }
             }
+
+#if !defined(__EMSCRIPTEN__)
+            // ── Bundled .loopui Subsystem inside .loop Programs (loopui.*) ──
+            if (name.rfind("loopui.", 0) == 0) {
+                std::string fn = name.substr(7);
+                std::string a0 = evaluated_args.size() > 0 ? evaluated_args[0].as_string() : "";
+                std::string a1 = evaluated_args.size() > 1 ? evaluated_args[1].as_string() : "";
+                if (fn == "bundle" || fn == "load" || fn == "use") {
+                    return Value(load_and_bundle_loopui_path(a0));
+                }
+                if (fn == "inline" || fn == "parse" || fn == "define") {
+                    return Value(apply_loopui_text_to_vm(a0));
+                }
+                if (fn == "set") {
+                    bool ok = bundled_loopui.set_property(a0, a1);
+                    if (ok) sync_bundled_loopui_widgets_to_window();
+                    return Value(ok);
+                }
+                if (fn == "widget" || fn == "add_widget") {
+                    bool ok = bundled_loopui.add_widget(a0, a1);
+                    if (ok) sync_bundled_loopui_widgets_to_window();
+                    return Value(ok);
+                }
+                if (fn == "export_text" || fn == "serialize") {
+                    return Value(bundled_loopui.to_canonical_text());
+                }
+                if (fn == "is_loaded" || fn == "has_bundle") {
+                    return Value(bundled_loopui.loaded);
+                }
+                if (fn == "info") {
+                    std::unordered_map<std::string, Value> m;
+                    m["loaded"] = Value(bundled_loopui.loaded);
+                    m["name"] = Value(bundled_loopui.name);
+                    m["author"] = Value(bundled_loopui.author);
+                    m["bg_base"] = Value(bundled_loopui.bg_base);
+                    m["accent"] = Value(bundled_loopui.accent);
+                    m["wallpaper_style"] = Value(bundled_loopui.wallpaper_style);
+                    m["card_radius"] = Value(static_cast<int64_t>(bundled_loopui.card_radius));
+                    m["widgets"] = Value(static_cast<int64_t>(
+                        current_window.draw_ops.size() +
+                        current_window.cards.size() +
+                        current_window.buttons.size()));
+                    return Value(m);
+                }
+            }
+
+            // ── Looping Package Bundle (.lpb) API inside .loop Scripts (lpb.*) ──
+            if (name.rfind("lpb.", 0) == 0) {
+                std::string fn = name.substr(4);
+                std::string p0 = evaluated_args.size() > 0 ? evaluated_args[0].as_string() : "";
+                std::string p1 = evaluated_args.size() > 1 ? evaluated_args[1].as_string() : "";
+                if (fn == "pack") {
+                    bool sign_cs = evaluated_args.size() > 2 ? evaluated_args[2].is_truthy() : true;
+                    lpb::PackageBundle b;
+                    std::string err;
+                    if (!lpb::PackageBundle::pack_from_directory(p0, b, sign_cs, &err)) return Value(false);
+                    std::string out = p1.empty() ? (b.manifest.name + ".lpb") : p1;
+                    return Value(b.write_lpb_file(out, &err));
+                }
+                if (fn == "verify") {
+                    bool felte_req = evaluated_args.size() > 1 ? evaluated_args[1].is_truthy() : false;
+                    std::string sys_v = evaluated_args.size() > 2 ? evaluated_args[2].as_string() : lpb::kDefaultSystemVersion;
+                    lpb::PackageBundle b;
+                    std::string err;
+                    if (!lpb::PackageBundle::load(p0, b, &err)) return Value(false);
+                    auto vr = b.verify(felte_req, sys_v, engine_version);
+                    return Value(vr.ok);
+                }
+                if (fn == "info" || fn == "inspect") {
+                    std::unordered_map<std::string, Value> m;
+                    lpb::PackageBundle b;
+                    std::string err;
+                    if (!lpb::PackageBundle::load(p0, b, &err)) {
+                        m["ok"] = Value(false);
+                        m["error"] = Value(err);
+                        return Value(m);
+                    }
+                    auto vr = b.verify(false, lpb::kDefaultSystemVersion, engine_version);
+                    m["ok"] = Value(vr.ok);
+                    m["name"] = Value(b.manifest.name);
+                    m["title"] = Value(b.manifest.title);
+                    m["version"] = Value(b.manifest.version);
+                    m["min_system_version"] = Value(b.manifest.min_system_version);
+                    m["entry"] = Value(b.manifest.entry);
+                    m["loopui"] = Value(b.manifest.loopui);
+                    m["cover"] = Value(b.manifest.cover);
+                    m["has_sig"] = Value(vr.has_signature);
+                    m["sig_valid"] = Value(vr.signature_valid);
+                    m["files"] = Value(static_cast<int64_t>(vr.file_count));
+                    if (!vr.ok) m["error"] = Value(vr.error);
+                    return Value(m);
+                }
+                if (fn == "unpack") {
+                    lpb::PackageBundle b;
+                    std::string err;
+                    if (!lpb::PackageBundle::load(p0, b, &err)) return Value(false);
+                    return Value(b.unpack_to_dir(p1.empty() ? ("build/" + b.manifest.name) : p1, &err));
+                }
+            }
+#endif
 
             // Interactive Console Input
             if (name == "input" || name == "read_line" || name == "prompt") {
@@ -3491,32 +3752,24 @@ public:
                 return Value(true);
             }
             if (name == "csid.trigger_auth") {
-                std::string u_name = evaluated_args.size() >= 1 ? evaluated_args[0].as_string() : "Jerix Ortiz";
-                std::string u_email = evaluated_args.size() >= 2 ? evaluated_args[1].as_string() : "jerix@cokistudios.com";
-
+                // Sin sesión confirmada por el servidor no hay identidad: nunca se inventa
+                auto id = LoopingCSID::verified_identity();
+                if (!id.ok) {
+                    std::cout << "[CS ID] " << id.error << ". Run 'looping auth login' first.\n";
+                    variables["csid_authenticated"] = Value(false);
+                    variables.erase("csid_user");
+                    return Value();
+                }
                 std::unordered_map<std::string, Value> u;
-                u["id"] = Value("usr_cs_" + CryptoUtils::sha256_hex(CryptoUtils::uuid_v4()).substr(0, 12));
-                u["name"] = Value(u_name);
-                u["email"] = Value(u_email);
-                u["client_id"] = Value("c0c11009-4ce0-4b11-8a01-1009c0c1e001");
-                u["scope"] = Value("openid profile email offline_access");
-                std::time_t now_t = std::time(nullptr);
-                std::tm now_tm{};
-#if defined(_WIN32)
-                gmtime_s(&now_tm, &now_t);
-#else
-                gmtime_r(&now_t, &now_tm);
-#endif
-                char time_buf[64];
-                std::strftime(time_buf, sizeof(time_buf), "%Y-%m-%dT%H:%M:%SZ", &now_tm);
-                u["auth_time"] = Value(std::string(time_buf));
-                u["provider"] = Value("CS ID Connect PKCE S256 (Hardware-Backed)");
+                u["id"] = Value(id.fields["sub"]);
+                u["sub"] = Value(id.fields["sub"]);
+                u["name"] = Value(id.fields["name"]);
+                u["email"] = Value(id.fields["email"]);
+                u["client_id"] = Value(std::string(LoopingCSID::kClientId));
+                u["provider"] = Value("CS ID Connect (OAuth 2.0 PKCE S256, verified by server)");
                 u["verified"] = Value(true);
-
                 variables["csid_user"] = Value(u);
                 variables["csid_authenticated"] = Value(true);
-                std::cout << color::CYAN << "[AUDIO SYNTH]" << color::RESET << " Tone 440 Hz for 50 ms\n";
-                std::cout << color::CYAN << "[AUDIO SYNTH]" << color::RESET << " Tone 880 Hz for 80 ms\n";
                 return Value(u);
             }
             if (name == "csid.render_button") {
@@ -4698,28 +4951,7 @@ public:
             // User Defined Function Call with return value & default args
             auto fn_it = functions.find(name);
             if (fn_it != functions.end()) {
-                auto fn = fn_it->second;
-                std::unordered_map<std::string, Value> saved_vars;
-                for (const auto& p : fn->params) {
-                    if (variables.find(p) != variables.end()) saved_vars[p] = variables[p];
-                }
-                for (size_t i = 0; i < fn->params.size(); ++i) {
-                    if (i < evaluated_args.size()) {
-                        variables[fn->params[i]] = evaluated_args[i];
-                    } else if (i < fn->default_values.size() && fn->default_values[i]) {
-                        variables[fn->params[i]] = eval(fn->default_values[i]);
-                    }
-                }
-                has_returned = false;
-                last_return_value = Value();
-                for (auto& s : fn->body) {
-                    execute_statement(s);
-                    if (has_returned || has_thrown) break;
-                }
-                Value ret = last_return_value;
-                has_returned = false;
-                for (const auto& [k, v] : saved_vars) variables[k] = v;
-                return ret;
+                return call_user_function(fn_it->second, evaluated_args);
             }
 
             // Fallback: If an imported Python module function was invoked, evaluate via Python Bridge
@@ -4741,6 +4973,357 @@ public:
         }
 
         return Value();
+    }
+
+    // Returns false when `fn` is not a NativWindow function, so DrawNative / NativBuffer can handle it.
+    bool eval_nativ_window(const std::string& fn, const std::vector<Value>& args,
+                           const std::vector<std::string>& arg_names, Value& out) {
+        auto s = [&](size_t i, const std::string& d = "") { return i < args.size() ? args[i].as_string() : d; };
+        auto n = [&](size_t i, double d = 0.0) { return i < args.size() ? args[i].as_number() : d; };
+        auto b = [&](size_t i, bool d = false) { return i < args.size() ? args[i].is_truthy() : d; };
+        auto add = [&](const DxDrawOp& op) {
+            current_window.add_draw_op(op);
+            has_active_window = true;
+            out = Value(static_cast<double>(current_window.draw_ops.size()));
+            return true;
+        };
+        auto state_op = [&](const std::string& kind) { DxDrawOp op; op.op = kind; return op; };
+        auto warn = [&](const std::string& msg) {
+            std::cerr << color::YELLOW << "[NATIVWINDOW]" << color::RESET << " " << msg << "\n";
+            out = Value(false);
+            return true;
+        };
+        // Accepts [x, y, x, y...] or [[x, y], [x, y]...]
+        auto points = [&](size_t i) {
+            std::vector<std::pair<double, double>> pts;
+            if (i >= args.size() || args[i].type != ValueType::List || !args[i].list_val) return pts;
+            const auto& l = *args[i].list_val;
+            for (size_t k = 0; k < l.size(); ++k) {
+                if (l[k].type == ValueType::Tuple) {
+                    pts.push_back({l[k].tuple_val.first, l[k].tuple_val.second});
+                } else if (l[k].type == ValueType::List && l[k].list_val) {
+                    if (l[k].list_val->size() >= 2) {
+                        pts.push_back({(*l[k].list_val)[0].as_number(), (*l[k].list_val)[1].as_number()});
+                    }
+                } else if (k + 1 < l.size()) {
+                    pts.push_back({l[k].as_number(), l[k + 1].as_number()});
+                    ++k;
+                }
+            }
+            return pts;
+        };
+        NativWindowStyle& st = current_window.style;
+
+        // Window identity
+        if (fn == "chrome") {
+            const std::string v = s(0, "none");
+            if (v != "system" && v != "minimal" && v != "none") return warn("chrome: use system, minimal or none.");
+            st.chrome = v;
+            out = Value(true);
+            return true;
+        }
+        if (fn == "shape") {
+            const std::string v = s(0, "rounded");
+            if (v == "rounded") st.shape_radius = n(1, 24);
+            else if (v == "path") st.shape_path = s(1);
+            else if (v != "circle" && v != "none") return warn("shape: use rounded, circle, path or none.");
+            st.shape = v == "none" ? "" : v;
+            if (!st.shape.empty()) st.resizable = false;
+            out = Value(true);
+            return true;
+        }
+        if (fn == "material") {
+            static const std::unordered_set<std::string> known = {"hud", "popover", "sidebar", "menu", "under", "fullscreen", "none"};
+            const std::string v = s(0, "hud");
+            if (!known.count(v)) return warn("material: use hud, popover, sidebar, menu, under, fullscreen or none.");
+            st.material = v == "none" ? "" : v;
+            out = Value(true);
+            return true;
+        }
+        if (fn == "drag") {
+            st.drag_regions.push_back({n(0), n(1), n(2), n(3)});
+            out = Value(true);
+            return true;
+        }
+        if (fn == "place") {
+            st.place = args.size() >= 2 ? nw_num(n(0)) + "," + nw_num(n(1)) : s(0, "center");
+            out = Value(true);
+            return true;
+        }
+        if (fn == "option") {
+            const std::string k = s(0);
+            if (k == "level") st.level = s(1, "normal");
+            else if (k == "appearance") st.appearance = s(1);
+            else if (k == "cursor") st.cursor = s(1);
+            else if (k == "shadow") st.shadow = b(1, true);
+            else if (k == "resizable") st.resizable = b(1, true);
+            else if (k == "escape") st.escape_closes = b(1, true);
+            else if (k == "opacity") st.opacity = std::clamp(n(1, 1.0), 0.05, 1.0);
+            else if (k == "fps") st.fps = std::clamp(n(1, 60.0), 1.0, 120.0);
+            else if (k == "title") current_window.title = s(1);
+            else return warn("unknown option \"" + k + "\".");
+            out = Value(true);
+            return true;
+        }
+
+        // Color and paint helpers: pure strings, usable wherever a fill is accepted
+        if (fn == "linear" || fn == "radial") {
+            std::string p = fn + "(";
+            for (size_t i = 0; i < args.size(); ++i) p += (i ? "," : "") + args[i].as_string();
+            out = Value(p + ")");
+            return true;
+        }
+        if (fn == "hsl") { out = Value(nw_hsl(n(0), n(1, 0.7), n(2, 0.5), n(3, 1.0))); return true; }
+        if (fn == "mix") { out = Value(nw_mix(s(0), s(1), n(2, 0.5))); return true; }
+
+        // Type
+        if (fn == "font") {
+            DxDrawOp op = state_op("font");
+            op.text = s(0);
+            op.extra = s(1, "regular");
+            op.value = n(2);           // tracking, in points
+            op.subtext = s(3, "left"); // left | center | right
+            op.flag = b(4);            // italic
+            return add(op);
+        }
+
+        // Vector drawing
+        if (fn == "path" || fn == "poly" || fn == "curve") {
+            DxDrawOp op = state_op("path");
+            if (fn == "path") op.text = s(0);
+            else op.text = nw_points_to_path(points(0), b(4, false), fn == "curve");
+            op.color1 = s(1);
+            op.border_color = s(2);
+            op.value = n(3, 1.5);
+            return add(op);
+        }
+        if (fn == "arc") {
+            DxDrawOp op = state_op("arc");
+            op.x = n(0); op.y = n(1); op.radius = n(2, 40);
+            op.w = n(3, -90); op.h = n(4, 270); // start / end, degrees clockwise from 3 o'clock
+            op.color1 = s(5, "#f8fafc");
+            op.value = n(6, 4.0);
+            op.flag = b(7, true);               // round caps
+            return add(op);
+        }
+
+        // Drawing state
+        if (fn == "push" || fn == "pop") return add(state_op(fn));
+        if (fn == "translate" || fn == "scale") {
+            DxDrawOp op = state_op(fn);
+            op.x = n(0, fn == "scale" ? 1.0 : 0.0);
+            op.y = n(1, fn == "scale" ? op.x : 0.0);
+            return add(op);
+        }
+        if (fn == "rotate") { // degrees, around an optional pivot
+            DxDrawOp op = state_op(fn);
+            op.value = n(0); op.x = n(1); op.y = n(2);
+            return add(op);
+        }
+        if (fn == "alpha") { DxDrawOp op = state_op(fn); op.value = std::clamp(n(0, 1.0), 0.0, 1.0); return add(op); }
+        if (fn == "blend") { DxDrawOp op = state_op(fn); op.text = s(0, "normal"); return add(op); }
+        if (fn == "shadow") { // no arguments: off
+            DxDrawOp op = state_op(fn);
+            op.color1 = s(0); op.radius = n(1, 12); op.x = n(2); op.y = n(3);
+            return add(op);
+        }
+        if (fn == "clip") {
+            DxDrawOp op = state_op(fn);
+            if (args.size() >= 4) {
+                op.x = n(0); op.y = n(1); op.w = n(2); op.h = n(3); op.radius = n(4);
+            } else {
+                op.text = s(0);
+            }
+            return add(op);
+        }
+
+        // Interaction
+        if (fn == "hotzone") {
+            DxDrawOp op = state_op(fn);
+            op.action = s(0); op.x = n(1); op.y = n(2); op.w = n(3); op.h = n(4);
+            return add(op);
+        }
+        if (fn == "on") {
+            const std::string ev = s(0);
+            if (!nw_is_event_name(ev)) return warn("unknown event \"" + ev + "\".");
+            // Both nw.on("frame", "tick") and nw.on("frame", tick) name the function.
+            std::string target = s(1);
+            if (args.size() > 1 && args[1].type != ValueType::String && arg_names.size() > 1) target = arg_names[1];
+            if (target.empty()) nw_handlers.erase(ev);
+            else nw_handlers[ev] = target;
+            current_window.custom_ui_mode = true;
+            has_active_window = true;
+            out = Value(true);
+            return true;
+        }
+        if (fn == "time") { out = Value(nw_state.time); return true; }
+        if (fn == "mouse_x") { out = Value(nw_state.mouse_x); return true; }
+        if (fn == "mouse_y") { out = Value(nw_state.mouse_y); return true; }
+        if (fn == "mouse_down") { out = Value(nw_state.mouse_down); return true; }
+        if (fn == "key_down") { out = Value(nw_state.keys.count(s(0)) > 0); return true; }
+        if (fn == "hover") {
+            out = args.empty() ? Value(nw_state.hovered) : Value(nw_state.hovered == s(0));
+            return true;
+        }
+        if (fn == "close") { nw_state.close_requested = true; out = Value(true); return true; }
+        if (fn == "snapshot") { out = Value(nw_snapshot(s(0, "build/window.png"), n(1), n(2, 2.0))); return true; }
+        return false;
+    }
+
+    Value call_user_function(std::shared_ptr<FunctionDefStmt> fn, const std::vector<Value>& call_args) {
+        std::unordered_map<std::string, Value> saved_vars;
+        for (const auto& p : fn->params) {
+            if (variables.find(p) != variables.end()) saved_vars[p] = variables[p];
+        }
+        for (size_t i = 0; i < fn->params.size(); ++i) {
+            if (i < call_args.size()) {
+                variables[fn->params[i]] = call_args[i];
+            } else if (i < fn->default_values.size() && fn->default_values[i]) {
+                variables[fn->params[i]] = eval(fn->default_values[i]);
+            }
+        }
+        has_returned = false;
+        last_return_value = Value();
+        for (auto& s : fn->body) {
+            execute_statement(s);
+            if (has_returned || has_thrown) break;
+        }
+        Value ret = last_return_value;
+        has_returned = false;
+        for (const auto& [k, v] : saved_vars) variables[k] = v;
+        return ret;
+    }
+
+    // ── NativWindow live runtime: script functions bound to window events ──
+    bool nw_is_live() const { return !nw_handlers.empty(); }
+
+    static bool nw_is_event_name(const std::string& ev) {
+        static const std::unordered_set<std::string> names = {
+            "frame", "click", "press", "release", "move", "drag", "scroll",
+            "key", "keyup", "action", "enter", "leave", "close"
+        };
+        return names.count(ev) > 0;
+    }
+
+    void nw_dispatch(const NwEvent& e) {
+        auto it = nw_handlers.find(e.name);
+        if (it == nw_handlers.end()) return;
+        auto fn = functions.find(it->second);
+        if (fn == functions.end()) {
+            std::cerr << color::RED << "[NATIVWINDOW]" << color::RESET << " No function \"" << it->second
+                      << "\" for event \"" << e.name << "\".\n";
+            nw_handlers.erase(it);
+            return;
+        }
+        std::vector<Value> a;
+        if (e.name == "frame") a = {Value(nw_state.time), Value(e.dx)};
+        else if (e.name == "scroll") a = {Value(e.dx), Value(e.dy)};
+        else if (e.name == "drag") a = {Value(e.x), Value(e.y), Value(e.dx), Value(e.dy)};
+        else if (e.name == "key" || e.name == "keyup" || e.name == "action" ||
+                 e.name == "enter" || e.name == "leave") a = {Value(e.id)};
+        else if (e.name != "close") a = {Value(e.x), Value(e.y)};
+
+        // What a frame draws lasts one frame; what any other event draws joins the static layer.
+        const bool is_frame = e.name == "frame";
+        if (current_window.draw_ops.size() > nw_static_ops) current_window.draw_ops.resize(nw_static_ops);
+        const size_t tones_before = current_window.tones.size();
+        nw_in_dispatch = true;
+        std::string err;
+        try {
+            call_user_function(fn->second, a);
+            if (has_thrown) err = thrown_error.empty() ? "uncaught throw" : thrown_error;
+        } catch (const std::exception& ex) {
+            err = ex.what();
+        }
+        nw_in_dispatch = false;
+        has_thrown = false;
+        if (!is_frame) nw_static_ops = current_window.draw_ops.size();
+        for (size_t i = tones_before; i < current_window.tones.size(); ++i) {
+            nw_state.pending_tones.push_back({current_window.tones[i].freq_hz, current_window.tones[i].duration_ms});
+        }
+        if (current_window.tones.size() > tones_before) {
+            current_window.tones.erase(current_window.tones.begin() + static_cast<long>(tones_before), current_window.tones.end());
+        }
+        if (!err.empty()) {
+            // Drop the handler so a broken frame function does not report 60 times per second.
+            std::cerr << color::RED << "[NATIVWINDOW]" << color::RESET << " Handler \"" << e.name
+                      << "\" stopped: " << err << "\n";
+            nw_handlers.erase(e.name);
+        }
+    }
+
+    // Everything drawn before going live is the static layer under each frame.
+    void nw_begin() {
+        nw_static_ops = current_window.draw_ops.size();
+        nw_state = NwLiveState();
+        for (auto it = nw_handlers.begin(); it != nw_handlers.end();) {
+            if (functions.count(it->second)) { ++it; continue; }
+            std::cerr << color::RED << "[NATIVWINDOW]" << color::RESET << " No function \"" << it->second
+                      << "\" for event \"" << it->first << "\".\n";
+            it = nw_handlers.erase(it);
+        }
+    }
+
+    void nw_frame(double dt) {
+        NwEvent e;
+        e.name = "frame";
+        e.dx = dt;
+        nw_state.time += dt;
+        nw_dispatch(e);
+    }
+
+    // Runs the frame handler up to `seconds` at 60 fps and leaves that frame in draw_ops.
+    void nw_simulate(double seconds) {
+        nw_begin();
+        nw_frame(0.0);
+        const int n = static_cast<int>(std::lround(std::clamp(seconds, 0.0, 600.0) * 60.0));
+        for (int i = 0; i < n; ++i) nw_frame(1.0 / 60.0);
+    }
+
+    bool nw_snapshot(const std::string& path, double seconds = 0.0, double scale = 2.0) {
+        if (!nw_in_dispatch) nw_simulate(seconds);
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE) && !defined(LOOPING_NO_SUBPROCESS)
+        auto slash = path.find_last_of('/');
+        if (slash != std::string::npos) ensure_dir_exists(path.substr(0, slash));
+        const bool ok = mac_native::snapshot_mac_window(current_window.to_directx_spec(), path, scale);
+#else
+        (void)path; (void)scale;
+        std::cerr << "[NATIVWINDOW] snapshot is only available on macOS.\n";
+        const bool ok = false;
+#endif
+        if (!nw_in_dispatch && current_window.draw_ops.size() > nw_static_ops) {
+            current_window.draw_ops.resize(nw_static_ops);
+        }
+        return ok;
+    }
+
+    NwLiveHost nw_make_host() {
+        NwLiveHost h;
+        h.state = &nw_state;
+        h.dispatch = [this](const NwEvent& e) {
+            if (e.name == "frame") nw_frame(e.dx);
+            else nw_dispatch(e);
+        };
+        h.handles = [this](const std::string& ev) { return nw_handlers.count(ev) > 0; };
+        h.sync = [this](DirectXWindowSpec& spec) {
+            spec.draw_ops = current_window.draw_ops;
+            if (!current_window.background.empty()) spec.bg_color = current_window.background;
+            spec.title = current_window.title;
+            spec.style = current_window.style;
+        };
+        return h;
+    }
+
+    // Opens the window in this process and blocks until it closes. max_frames > 0 closes it by itself.
+    int nw_run_live(int max_frames = 0) {
+        nw_begin();
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE) && !defined(LOOPING_NO_SUBPROCESS)
+        NwLiveHost host = nw_make_host();
+        return mac_native::run_mac_live_window(current_window.to_directx_spec(), host, max_frames);
+#else
+        (void)max_frames;
+        return 1;
+#endif
     }
 
     Value invoke_callable(const std::string& fn_name, const std::vector<Value>& call_args) {
@@ -5313,8 +5896,20 @@ public:
                 "zbash-utils", "zbash_utils", "loop.zbash-utils", "zbash",
                 "csharp", "cs", "loop.csharp", "obj3d", "mesh3d",
                 "loopize++", "loopize", "loopize_pp", "loop.loopize",
-                "DrawNative", "drawnative", "draw_native", "dn", "loop.drawnative", "loop.DrawNative"
+                "DrawNative", "drawnative", "draw_native", "dn", "loop.drawnative", "loop.DrawNative",
+                "NativWindow", "nativwindow", "nw", "loop.nativwindow",
+                "NativBuffer", "nativbuffer", "nb", "loop.nativbuffer", "loop.NativBuffer", "loopui", "lpb"
             };
+            if (!imp->alias.empty()) {
+                module_aliases[imp->alias] = mod;
+            }
+#if !defined(__EMSCRIPTEN__)
+            if (mod.size() > 7 && mod.substr(mod.size() - 7) == ".loopui") {
+                load_and_bundle_loopui_path(mod);
+                imported_modules.insert(mod);
+                return;
+            }
+#endif
             std::string local_manifest_check = "./modules/" + mod + "/smile.json";
             std::ifstream mf_check(local_manifest_check);
             if (!mf_check.good() && stdlib_modules.count(mod) > 0) {
@@ -5525,6 +6120,9 @@ public:
         if (auto app = std::dynamic_pointer_cast<AppDefineStmt>(stmt)) {
             app_name = app->app_name;
             if (!app->version.empty()) app_version = app->version;
+            if (current_window.title.empty() || current_window.title == "HoloApp Window") {
+                current_window.set_title(app->app_name);
+            }
             if (app->kind == "game3d") {
                 current_scene3d.active = true;
                 current_scene3d.world_name = app->app_name;
@@ -6017,6 +6615,56 @@ public:
 
     // ── Execute File (Supports .loop scripts with Invis. Compile Auto-Binary Cache & direct LPBN / Native Binaries) ──
     bool execute_file(const std::string& path) {
+#if !defined(__EMSCRIPTEN__)
+        {
+            std::error_code ec;
+            std::filesystem::path fsp(path);
+            if (fsp.has_parent_path()) current_source_dir = fsp.parent_path().string();
+            // 0. Direct Looping Package Bundle (.lpb) Execution (file or folder)
+            if (fsp.extension() == ".lpb" ||
+                (std::filesystem::is_directory(fsp, ec) && !fsp.filename().empty() && fsp.extension() == ".lpb")) {
+                lpb::PackageBundle bundle;
+                std::string lpb_err;
+                if (!lpb::PackageBundle::load(fsp, bundle, &lpb_err)) {
+                    std::cerr << color::RED << "[LPB ERROR] " << lpb_err << color::RESET << "\n";
+                    return false;
+                }
+                auto vr = bundle.verify(false, lpb::kDefaultSystemVersion, engine_version);
+                if (!vr.ok) {
+                    std::cerr << color::RED << "[LPB VERIFY BLOCKED] " << vr.error << color::RESET << "\n";
+                    return false;
+                }
+                print_banner();
+                std::cout << color::CYAN << "[LPB BUNDLE]" << color::RESET << " Running "
+                          << color::BOLD << bundle.manifest.title << color::RESET
+                          << " (" << bundle.manifest.name << " v" << bundle.manifest.version
+                          << " | Min OS: " << bundle.manifest.min_system_version
+                          << " | CS .sig: " << (vr.signature_valid ? "VERIFIED" : "UNSIGNED") << ")\n";
+                virtual_lpb_files = bundle.files;
+                if (!bundle.manifest.loopui.empty()) {
+                    load_and_bundle_loopui_path(bundle.manifest.loopui);
+                }
+                std::string entry_key = bundle.manifest.entry.empty()
+                    ? (bundle.manifest.name + "/main.loop")
+                    : bundle.manifest.entry;
+                if (bundle.files.find(entry_key) == bundle.files.end()) {
+                    entry_key = bundle.manifest.name + "/" + entry_key;
+                }
+                auto eit = bundle.files.find(entry_key);
+                if (eit == bundle.files.end()) {
+                    std::cerr << color::RED << "[LPB ERROR] Missing entry: " << entry_key << color::RESET << "\n";
+                    return false;
+                }
+                auto t0 = std::chrono::high_resolution_clock::now();
+                execute_code(eit->second);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::cout << "\n" << color::GREEN << "[OK] .lpb execution completed in "
+                          << std::fixed << std::setprecision(2) << ms << "ms!" << color::RESET << "\n";
+                return true;
+            }
+        }
+#endif
         std::ifstream test_open(path, std::ios::binary);
         if (!test_open.is_open()) {
             std::cerr << color::RED << "❌ Error: Cannot open file: " << path << color::RESET << "\n";

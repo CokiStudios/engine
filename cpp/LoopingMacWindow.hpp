@@ -17,6 +17,17 @@ namespace looping {
 namespace mac_native {
 
 int run_mac_native_window(const DirectXWindowSpec& spec, int max_frames = 0, bool show_window = true);
+// Script-driven window: runs in the caller's process and blocks until it closes.
+int run_mac_live_window(const DirectXWindowSpec& spec, NwLiveHost& host, int max_frames = 0);
+// Renders the custom UI off screen, window shape and transparency included. An empty path skips
+// the file; `out_rgba` receives premultiplied RGBA rows, top to bottom. Materials are not captured.
+bool snapshot_mac_window(const DirectXWindowSpec& spec, const std::string& png_path, double scale = 2.0,
+                         std::vector<uint8_t>* out_rgba = nullptr);
+int run_mac_nativbuffer_window(const DirectXWindowSpec& spec,
+                               const void* bundled_ui_ptr = nullptr,
+                               const void* virtual_files_ptr = nullptr,
+                               int max_frames = 0,
+                               uint64_t* out_digest = nullptr);
 
 } // namespace mac_native
 } // namespace looping

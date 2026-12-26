@@ -22,7 +22,7 @@ endif
 CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -pthread
 
 SRC = main.cpp
-HEADERS = LoopingValue.hpp Looping3D.hpp LoopingAST.hpp LoopingDirectXWindow.hpp LoopingMacWindow.hpp LoopingStage.hpp LoopingCompiler.hpp LoopingPythonBridge.hpp LoopingCSharpBridge.hpp LoopizeCore.hpp LoopingParser.hpp LoopingInterpreter.hpp LoopingREPL.hpp
+HEADERS = LoopingValue.hpp Looping3D.hpp LoopingAST.hpp LoopingNativWindow.hpp LoopingDirectXWindow.hpp LoopingMacWindow.hpp LoopingStage.hpp LoopingCompiler.hpp LoopingPythonBridge.hpp LoopingCSharpBridge.hpp LoopizeCore.hpp LoopingParser.hpp LoopingInterpreter.hpp LoopingCSIDAuth.hpp LoopingREPL.hpp NativBuffer.hpp LoopingPackageBundle.hpp
 
 ifneq ($(wildcard ../Makefile),)
     TARGET = ../bin/looping$(EXE_EXT)
@@ -36,7 +36,7 @@ BINDIR ?= $(PREFIX)/bin
 
 all: $(LOCAL_TARGET) $(TARGET)
 
-LoopingMacWindow.o: LoopingMacWindow.mm LoopingMacWindow.hpp LoopingDirectXWindow.hpp
+LoopingMacWindow.o: LoopingMacWindow.mm LoopingMacWindow.hpp LoopingNativWindow.hpp LoopingDirectXWindow.hpp NativBuffer.hpp
 	$(CXX) $(CXXFLAGS) -fobjc-arc $(ARCH_FLAGS) -I. -c LoopingMacWindow.mm -o LoopingMacWindow.o
 
 LoopingAsmCore.o: LoopingAsmCore.S
